@@ -104,14 +104,61 @@ Vulkan/GPU-эксперименты (см. раздел ниже):
   `export SUDO_PASS='<пароль>'` перед запуском.
 - Пустые маркеры `~/llm/HEAD` (роль головы) и `~/llm/disabled` (стоп воркера) — создаются автоматически.
 
-## Vulkan/GPU — текущее состояние (29.11.2026)
+## GPU — итог исследования (29.11.2026): воркер на CPU, GPU — тупик
 
-- На воркере (Mali GPU) собирается llama.cpp b12845 с `-DGGML_VULKAN=ON`
-  (`build-vk3.sh` + `build-resume.sh`, лог `worker/llm/build-vk.log`): libggml-vulkan.so собрана,
-  на момент экспорта шли unity-объекты libllama (~78%).
-- На голове Ubuntu Touch Vulkan ищется через LXC-контейнер Android (`gpu-*.sh`):
-  android-сборка копируется в `/var/lib/lxc/android/rootfs/data/local/tmp/llm`,
-  запуск через `lxc-attach` с `LD_LIBRARY_PATH=.:/vendor/lib64:/system/lib64:/vendor/lib64/egl`.
+**РЕШЕНИЕ: воркер Redmi Note 13 работает на CPU (`ggml-rpc-server -t 4`).**
+GPU-ускорение на Adreno 610 недостижимо: единственный работающий режим в ~20× медленнее CPU.
+
+### Redmi Note 13 (Snapdragon 685 «bengal», Adreno 610, Android 15, Termux)
+
+Замеры Qwen2.5-3B Q4_K_M (pp64/tg32, т/с):
+
+| Режим | pp64 | tg32 |
+|---|---|---|
+| **CPU t4 (принят)** | **7.49** | **5.07** |
+| CPU t8 | 8.87 | 4.28 |
+| GPU OpenCL generic-ядра + clamp + `-fa 0` | 0.39 | 0.25 |
+
+Что выяснено по путям GPU:
+- **Доступ к GPU из Termux (рецепт, проверен):** `LD_LIBRARY_PATH=/vendor/lib64` открывает
+  vendor-библиотеки (bionic разрешает путь); `libOpenCL.so` есть в `/vendor/etc/public.libraries.txt`.
+  Для llama.cpp: скопировать `/vendor/lib64/libOpenCL.so` в каталог сборки (иначе NEEDED берёт
+  Termux-заглушку ocl-icd) и запускать с `LD_LIBRARY_PATH=.:$PREFIX/lib:/vendor/lib64`
+  (vendor ПОСЛЕДНИМ, иначе ломается libc++_shared). `LD_PRELOAD` vendor-путей запрещён
+  namespace «(default)». После этого бэкенд видит `QUALCOMM Adreno(TM) 610 (OpenCL 2.0)`.
+- **Vulkan — тупик на уровне драйвера:** Adreno 610 = Vulkan 1.1.128, нет `VK_KHR_16bit_storage`
+  (все storage16-фичи = 0), llama.cpp требует его безусловно → `Unsupported device`.
+  Детект устройства возможен: системный `/system/lib64/libvulkan.so` (подложить как libvulkan.so.1)
+  + ICD-манифест на `/vendor/lib64/hw/vulkan.adreno.so` через `VK_DRIVER_FILES`;
+  Termux-овский загрузчик драйвер не находит.
+- **OpenCL, Adreno-оптимизированные ядра (по умолчанию):** segfault в компиляторе Qualcomm
+  `libllvm-qcom.so → llvm::QGPUI64EmulatePass::emulateModule` (эмуляция 64-бит integer) при
+  сборке matmul/flash-attn ядер. Баг закрытого драйвера, не обходится.
+- **OpenCL, generic-ядра** (`-DGGML_OPENCL_USE_ADRENO_KERNELS=OFF -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF
+  -DGGML_OPENCL_TARGET_VERSION=200`): ядра компилируются, но крах `clEnqueueNDRangeKernel -54`
+  (CL_INVALID_WORK_GROUP_SIZE) + segfault компилятора на flash attention.
+- **Рабочий фикс (экспериментальный, в логах воркера):** патч `enqueue_ndrange_kernel` —
+  clamp local_work_size под `CL_KERNEL_WORK_GROUP_SIZE` ядра (уменьшать ведущее измерение,
+  округлять global) + запуск с `-fa 0`. GPU считает без краха, но 0.25 т/с — generic-ядра
+  не оптимизированы под Adreno. Upstream issue [#13115](https://github.com/ggml-org/llama.cpp/issues/13115)
+  (закрыт stale, не решён).
+- Артефакты на воркере: `~/llm/llama.cpp-b12845/build-cl` (исходник восстановлен из
+  `ggml-opencl.cpp.orig`, сборка чистая), логи `~/llm/{clbench*,clgen,nofa*,trace*,clamp*,build-clg}.log`,
+  пробы `~/llm/vktest/` (probe.c, clprobe.c, clinit.c, adreno_icd.json). Модель `~/llm/qwen3b.gguf`
+  скачана на воркер (2.1 ГБ, с HF). Ключ компьютера chatbox-redmi добавлен в authorized_keys воркера —
+  доступ напрямую: `ssh -i redmi_key -p 8022 node@192.168.8.124`.
+- `start-worker.sh`: rpc-server зафиксирован с `-t 4` (оптимум SD685: 2×A73+6×A53, t4 лучше t8 по tg).
+
+### Redmi Note 8 Pro (голова, Helio G90T, Mali-G76) — до перепрошивки на Android
+
+- Vulkan — тупик: драйвер Mali r20p0 не экспортирует `vk_icdGetInstanceProcAddr` (проверено grep по
+  `/vendor/lib64/egl/libGLES_mali.so`), ни загрузчики, ни ICD-манифесты, ни HAL не дают устройство.
+- OpenCL РАБОТАЕТ: `clGetPlatformIDs → platforms=1` через LXC-контейнер Android
+  (`lxc-attach`, `LD_LIBRARY_PATH=.:/vendor/lib64`, лоадер `libOpenCL.so.1` подложен в каталог).
+  Сборка OpenCL переносилась в `/var/lib/lxc/android/rootfs/data/local/tmp/cl` — эксперимент
+  прерван перепрошивкой головы на Android (другой агент). На свежем Android головы путь к
+  Mali-G76 OpenCL стоит перепроверить — G76 новее и сильнее Adreno 610.
+- Скрипты экспериментов: `head/llm/gpu-*.sh`, `build-cl*.sh`, `cltest.c` (~120 файлов).
 
 ---
 

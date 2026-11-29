@@ -8,7 +8,7 @@ sleep 1
 RPC_BIN="$BIN_DIR/ggml-rpc-server"
 [ -x "$RPC_BIN" ] || RPC_BIN="$BIN_DIR/rpc-server"
 if [ -x "$RPC_BIN" ]; then
-  LD_LIBRARY_PATH="$BIN_DIR" nohup "$RPC_BIN" -H 0.0.0.0 -p 50100 \
+  LD_LIBRARY_PATH="$BIN_DIR" nohup "$RPC_BIN" -H 0.0.0.0 -p 50100 -t 4 \
     > "$LLM_DIR/rpc.log" 2>&1 &
   echo $! > "$LLM_DIR/rpc.pid"
 fi
