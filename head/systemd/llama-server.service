@@ -1,0 +1,16 @@
+[Unit]
+Description=llama.cpp LLM server (qwen2.5-3b)
+After=network.target
+
+[Service]
+Type=simple
+User=phablet
+WorkingDirectory=/home/phablet/llm/llama-b12845
+Environment=LD_LIBRARY_PATH=/home/phablet/llm/llama-b12845
+ExecStart=/home/phablet/llm/llama-b12845/llama-server -m /home/phablet/llm/qwen3b.gguf --host 0.0.0.0 --port 8080 -t 2 -c 4096 --metrics --rpc 192.168.8.124:50100
+Restart=always
+RestartSec=10
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

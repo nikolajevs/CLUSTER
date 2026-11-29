@@ -1,0 +1,10 @@
+[
+ {
+  "name": "23124RA7EO",
+  "host": "192.168.8.124",
+  "port": 9090,
+  "role": "worker",
+  "ssh_port": 8022,
+  "rpc_port": 50100
+ }
+]

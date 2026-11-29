@@ -1,0 +1,2 @@
+Cmnd_Alias CLUSTER_SVC = /bin/sh -c cp /home/phablet/llm/llama-server.service.tmp /etc/systemd/system/llama-server.service && systemctl daemon-reload && systemctl restart llama-server
+phablet ALL=(root) NOPASSWD: /usr/bin/systemctl restart llama-server, /usr/bin/systemctl stop llama-server, /usr/bin/systemctl daemon-reload, CLUSTER_SVC

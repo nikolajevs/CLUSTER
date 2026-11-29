@@ -1,0 +1,6 @@
+[Unit]
+Description=Cap systemd journal at 50M
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/journalctl --vacuum-size=50M

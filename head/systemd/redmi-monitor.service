@@ -1,0 +1,13 @@
+[Unit]
+Description=Redmi phone status dashboard :9090
+After=network.target
+
+[Service]
+Type=simple
+User=phablet
+ExecStart=/usr/bin/python3 /home/phablet/llm/monitor.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

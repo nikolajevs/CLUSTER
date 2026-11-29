@@ -1,0 +1,2 @@
+# All text files check out with LF — shell scripts must not get CRLF on Linux
+* text=auto eol=lf

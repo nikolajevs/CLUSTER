@@ -1,0 +1,2 @@
+/data/data/com.termux/files/home/llm/monitor.py:651: SyntaxWarning: invalid escape sequence '\/'
+  if(url){const bl=$('backlink');bl.style.display='';bl.href=url.replace(/\/$/,'')+'/';}
