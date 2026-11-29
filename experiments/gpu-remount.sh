@@ -1,0 +1,8 @@
+S() { printf '%s\n' "$SUDO_PASS" | sudo -S -p '' "$@"; }
+R=/var/lib/lxc/android/rootfs
+echo ===REMOUNT-VENDOR===
+S lxc-attach -n android -- /system/bin/sh -c 'mount -o remount,rw /vendor 2>&1; mkdir -p /vendor/etc/vulkan/icd.d 2>&1 && echo dir-ok'
+S sh -c 'printf "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"/vendor/lib64/egl/libGLES_mali.so\",\"api_version\":\"1.1.0\"}}" > /home/phablet/llm/vk/mali_icd.json'
+S cp /home/phablet/llm/vk/mali_icd.json $R/vendor/etc/vulkan/icd.d/ 2>&1 && echo icd-placed
+echo ===LIST-DEVICES===
+S lxc-attach -n android -- /system/bin/sh -c 'cd /data/local/tmp/vk/bin; LD_LIBRARY_PATH=.:/vendor/lib64:/system/lib64:/vendor/lib64/egl LD_PRELOAD=./libandroid-support.so ./llama-bench --list-devices' 2>&1 | head -14

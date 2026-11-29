@@ -239,3 +239,18 @@ USB-кабель больше не обязателен. SIM Tele2 (LTE) в те
   и `Get-NetIPAddress -AddressFamily IPv4` (адрес компьютера в сети 10.42.0.x).
 - Временный сервер раздачи ключа (порт 8000) остановлен, правило фаервола не создавалось
   (node.exe уже разрешён в Windows Firewall).
+
+## Исследование GPU (2026-11-29, продолжение)
+
+Полные итоги — **[docs/GPU.md](docs/GPU.md)**. Кратко:
+- Vulkan на Mali-G76 (драйвер r20p0) — тупик: нет `vk_icdGetInstanceProcAddr`, загрузчик старый HAL.
+- **OpenCL-драйвер работает** в Android-контейнере (`clGetPlatformIDs → 1`).
+- llama.cpp с GGML_OPENCL собран в Termux; перенос в контейнер блокирует конфликт
+  Termux-libc ↔ bionic (`_Unwind_Resume` → segfault). Shim для CL3.0-символов готов (`experiments/cl-shim.c`).
+- Рабочие пути: кросс-компиляция с Android NDK на ПК, либо GPU-нода на Android+Termux напрямую (Note 13/Adreno).
+
+Все скрипты экспериментов (120 шт., пароли заменены на `\`) — в **[experiments/](experiments/)**:
+`gpu-*` (Vulkan/OpenCL-разведка), `cl-*` (OpenCL-сборка и деплой), `build-*` (сборки llama.cpp),
+`dbg-*` (диагностика портов/CPU/RPC), `elf-needed.py` (ELF-парсер), `cltest.c` (проверка OpenCL).
+
+Список совместимых приложений OpenStore (195 шт., игры/медиа) — [docs/openstore-apps.txt](docs/openstore-apps.txt).

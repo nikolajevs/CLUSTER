@@ -1,0 +1,195 @@
+Media & Video | YouTube | youtube-web.mateo-salta | 99 | 2025-09-23 | a youtube.com webapp
+Games | Tux Racer | tuxracer.abmyii | 45 | 2025-04-23 | Racing Penguins
+Games | Circle Jump | circlejump.abmyii | 43 | 2024-02-05 | How far can you get? Tap to jump from circle to circle for as long as you can.
+Games | Gearboy Color | gearboy.bhdouglass | 40 | 2023-02-06 | A Game Boy / Game Boy Color Emulator
+Games | Harbour AirCraft War | me.lduboeuf.aircraftwar | 31 | 2022-10-18 | Shoot them up aircraft game
+Games | Machines vs. Machines | neopar.mvm | 27 | 2023-09-23 | A classic tower defense game.
+Games | Dead Ascend | deadascend.mateo-salta | 25 | 2023-01-10 | A hand-drawn, open source, point'n'click-like 2D adventure game written in Qt/QML and Javascript.
+Media & Video | MiTubo | it.mardy.mitubo | 23 | 2025-11-02 | Simple stream video player
+Games | Finger Painting | finger-painting.bhdouglass | 20 | 2024-09-17 | A simple doodling app for kids
+Games | Solitaire | solitaire.foxmoxie | 17 | 2023-01-20 | Klondike Solitaire for Ubuntu Touch
+Games | Dotty | com.ubuntu.developer.robert-ancell.dotty | 16 | 2023-07-01 | Link as many dots as you can in thirty moves!
+Games | Five Letters | five-letters.dobey | 15 | 2023-02-03 | Make words from five letters
+Games | Hextris Lite | hextrislite.cibersheep | 14 | 2024-09-06 | Hexagonal tetris-like game
+Games | Paddle Warrior | paddle-warrior.bhdouglass | 14 | 2023-02-06 | Clone of the classic Breakout game
+Games | t-tris | ttris.lduboeuf | 14 | 2023-07-20 | Tetris like game
+Media & Video | Gallery | gallery.ubports | 14 | 2026-10-27 | Gallery application for your photo collection
+Media & Video | GasTube | gastube.alphaliu01 | 13 | 2026-10-12 | Watch and download YouTube videos without ads.
+Games | Monster Wars | monsterwars.t-mon | 12 | 2023-12-04 | Strategy game consisting of a pillow fight between monsters.
+Games | Where We're Going, We Do Need Roads | roads.bhdouglass | 12 | 2023-02-09 | Race through a pixel word, but watch out for the bricks!
+Games | Dice Roller | dice-roller.bhdouglass | 11 | 2024-04-24 | Simulate rolling dice
+Games | Quake II Touch | quake2touch.fredldotme | 11 | 2025-10-26 | Classic Quake II for Ubuntu Touch
+Entertainment | Yari Ka! | yarika.kugiigi | 11 | 2025-04-01 | A simple but powerful although useless app.
+Media & Video | Kodimote | kodimote.luksus | 11 | 2023-01-27 | A remote control application for Kodi
+Games | 100balls | 100balls.jonnius | 10 | 2022-12-29 | Try not to lose any balls
+Games | PathWind Fork | pathwindfork.mateo-salta | 10 | 2023-01-16 | Fly for your life!
+Games | Taquin | taquin.aloysliska | 10 | 2024-10-21 | A 15 puzzle game
+Games | Tents | tents.robert-ancell | 10 | 2023-07-01 | Camping puzzle game
+Games | pairsUp | pairs-up.skyblue | 10 | 2022-12-28 | A simple matching card game for kids.
+Games | Hangman | hangman.arc676 | 9 | 2026-03-16 | An implementation of the popular word guessing game
+Games | QVBAM | emanuelesorce.qvbam | 9 | 2025-08-24 | GBA emulator
+Games | SuperTTT | superttt.emanuelesorce | 9 | 2025-08-24 | Super Tic Tac Toe
+Media & Video | RAVEN Downloader | raven.downloader.shohag | 9 | 2026-11-08 | A multi-platform video downloader for Ubuntu Touch
+Games | Dino | dino.collaproductions | 8 | 2023-08-31 | Google Chrome's offline minigame
+Entertainment | Big Moving Text (fork) | bigmovingtext.wilfridd | 8 | 2024-06-03 | It's big, it's moving and it's text...!
+Entertainment | PodCat | podcat.cibersheep | 8 | 2026-11-08 | Podcast manager fork of Podbird
+Games | Tap Tap Tap | taptaptap.collaproductions | 7 | 2023-08-31 | Every tap matters
+Games | Tower Crash | tower-crash.surajyadav | 7 | 2026-10-30 | Helix jump arcade game for Ubuntu Touch
+Games | 8192 | 8192.alaskalinuxuser | 6 | 2025-11-11 | A game. About squares.
+Games | Flappy Fish | flappyfish.collaproductions | 6 | 2023-08-31 | Ubuntu Touch clone of the classic game
+Games | Planarity | planarity.rschroll | 6 | 2025-09-03 | Rearrange the vertices so that no two edges intersect
+Games | Space Invaders | spaceinvaders.cibersheep | 6 | 2025-10-12 | Space Invaders made with SVG files (aka Space InVectors)
+Games | Turnstile Puzzle | turnstile.cibersheep | 6 | 2025-02-04 | Oldschool puzzle. Rotate the circles to match the pattern
+Games | kottslunga | kottslunga | 6 | 2026-11-28 | Help the squirrel fling cones at the trolls who took over the forest.
+Media & Video | Invidious | invidious | 6 | 2023-02-03 | Invidious - An alternative video platform for YouTube
+Media & Video | Jellyfin Media Center | jellyfin.tafitson | 6 | 2023-02-13 | Jellyfin Client
+Games | Animal Farm | animal-farm.bhdouglass | 5 | 2024-04-30 | Animal Noises for babies
+Games | Blackjack | blackjack-app.alaskalinuxuser | 5 | 2025-11-05 | Blackjack Card Game for Ubuntu
+Games | Neverball & Neverputt | neverball.semphris | 5 | 2026-03-25 | (24.04 only) Tilt the floor to roll a ball through an obstacle course before time runs out or compete with each other in multiplayer miniature golf!
+Games | Swipeout | swipeout.t-mon | 5 | 2023-12-04 | A classic unblock game.
+Games | That Circle Puzzle | circlepuzzle.cibersheep | 5 | 2024-10-08 | Rotate the circles of the puzzle until each matches a color
+Games | UBports NetWalk | ubuntu-netwalk.mateo-salta | 5 | 2023-01-10 | Ubports NetWalk app
+Media & Video | PlutoTV | plutotv.nuno | 5 | 2025-01-02 | plutotv web app for ubuntu touch
+Games | Block Ninja | blockninja.jhayapp | 4 | 2024-01-15 | Block ninja
+Games | Fish Tank | fishtank.bhdouglass | 4 | 2024-07-09 | Watch fish swim around in a virtual fish tank
+Games | Flappy Bird | flappybird.firelestics | 4 | 2023-08-25 | #Flappy-Bird
+Games | Guess Words | guess-words.bhdouglass | 4 | 2024-04-03 | Get your teammate to correctly guess the word
+Games | Hnefatafl | hnefatafl.andrisk | 4 | 2024-10-27 | An ancient nordic board game.
+Games | Mines | mines.alaskalinuxuser | 4 | 2025-11-11 | Clear the minefield.
+Games | Mini Maker Farm (Fork) | minimakerfa.bhdouglass | 4 | 2024-04-28 | Create and have fun!
+Games | Moose Run | mooserun.johanfinn | 4 | 2026-11-26 | Run through the forest as a moose – dodge stumps, branches and woodpiles and pick lingonberries. Svenska & English.
+Games | Zork (En) | zork-i-en.cibersheep | 4 | 2025-10-23 | Original game of Zork. Type commands to go forward in the story.
+Entertainment | Roumenator | roumenator.xdub | 4 | 2023-08-01 | App for browsing rouming.cz content
+Entertainment | UBdious-port | ubdious-port.chromiumos-guy | 4 | 2025-11-30 | An unofficial webapp for the YouTube frontend Invidious ported to Focal.
+Media & Video | Diaporama | diaporama.vlad | 4 | 2025-01-23 | Get your photos back and enjoy them again
+Media & Video | PicPocket | picpocket.brennoflavio | 4 | 2026-09-18 | An Immich Client App
+Games | Birdle - The Daily Bird Guessing Game | com.rainingrock.birdle | 3 | 2025-09-03 | The daily guessing game for Bird Lovers.
+Games | Chromatic | palette.alaskalinuxuser | 3 | 2026-04-20 | A game about arranging colors
+Games | CitySim | city.alaskalinuxuser | 3 | 2026-05-21 | A relaxing city simulation game
+Games | Idle Civ (Beta) | idle-civ.bhdouglass | 3 | 2026-11-18 | Guide your civilization throughout the ages!
+Games | Mini Maker Forest Fairies (Fork) | minimakerff.bhdouglass | 3 | 2023-02-06 | Create and have fun!
+Games | Peg Solitaire | peg.cibersheep | 3 | 2025-09-03 | Solitaire game. Jump on all pegs until just only one is left on the board
+Games | Rock Paper Scissors Lizard Spock | rpsls.cibersheep | 3 | 2024-11-17 | Play this classic game expanded with additional weapons
+Games | Space Invaderz | space-invaderz.flaburgan | 3 | 2026-03-26 | How long will you survive the space battle?
+Games | Sudoku Fox | sudokufox.lluise | 3 | 2023-07-11 | Complete sudoku game for sudoku lovers
+Games | TwinPlay | twinplay.barrydegraaff | 3 | 2026-11-26 | Nintendo DS emulator for Ubuntu Touch
+Games | trollculator | trollculator | 3 | 2026-09-28 | A troll calculator for Ubuntu Touch
+Media & Video | TwitchViewer | twitchviewer.kallisto-app | 3 | 2026-01-15 | Native Twitch client - Watch streams on Ubuntu Touch
+Games | Akari Puzzle Game | akari.alaskalinuxuser | 2 | 2025-11-07 | A puzzle game about lights.
+Games | Asteroid Revival | org.arctiagames.ast | 2 | 2025-05-10 | (Yet) Not another messy space shooter
+Games | Chess Clock | chessclock.jonas | 2 | 2025-09-04 | Simple chess clock for Ubuntu Touch
+Games | Chess Clock | clockchess.alaskalinuxuser | 2 | 2026-10-23 | A chess clock that doesn't put the screen in landscape mode.
+Games | Cruel Fury 3D | cruelfury.plm | 2 | 2026-11-29 | Neon cyberpunk boomer-shooter 3D FPS with dual-thumb touch controls, Mighty Boot kick, synth soundtrack & Lomiri haptics.
+Games | Cut the rope 2 | cuttherope.felipe | 2 | 2024-05-09 | Es un juego de cortar cuerdas para que un bicho se coma su caramelo.
+Games | Falling Blocks | fallingblocks.sanderklootwijk | 2 | 2022-12-28 | A game with falling blocks
+Games | Game of the Amazons | amazons.arc676 | 2 | 2025-09-18 | A board game related to go and chess
+Games | GearSystem | gearsystem.alaskalinuxuser | 2 | 2026-02-26 | A Sega Master System / Game Gear Emulator for Ubuntu Touch
+Games | Geocaching for UT | geocaching.evilbunny | 2 | 2026-07-11 | An app for using geocaching.com (unofficial) on Ubuntu Touch
+Games | Horizon Roads 3D | horizonroads.plm | 2 | 2026-11-23 | Endless scenic 3D road-trip driving game across 6 biomes with dynamic time-of-day, weather, tactile cockpit dashboards, tilt steering & Zen Auto-Drive.
+Games | Interstellar Text Adventure | interstellar.cibersheep | 2 | 2024-09-10 | Promotional text adventure from the film
+Games | Lode Runner | loderunner.cibersheep | 2 | 2026-10-01 | The legendary 1983 running and digging arcade game rebuilt on top of loderunner-ng for Ubuntu Touch
+Games | Neverbore Picross Fork | neverbore.mateo-salta | 2 | 2023-01-16 | Nonogram puzzle game
+Games | Only Connect | onlyconnect.irnbru | 2 | 2023-08-09 | The Connecting Walls
+Games | PRANG! | prang.ultrasonicmadness | 2 | 2023-08-31 | Collect food, avoid enemies and achieve the high score. Based on Atomic Shrimp's scambaiting series.
+Games | Pictionary Generator | pictionarygenerator.red | 2 | 2023-02-27 | A Pictionary-ish Word Generator app so that you can take the game wherever you go.
+Games | Quixe | quixe.cibersheep | 2 | 2025-10-12 | Glulx Machine for Playing Interactive Fiction Games
+Games | Snake Game for UT | snake.shapa | 2 | 2025-12-21 | Snake Game
+Games | Sudoku | sudoku.alaskalinuxuser | 2 | 2025-11-11 | Sudoku game for Ubuntu devices.
+Games | SuperTuxKart Touch | supertuxkarttouch.dixonsolutions | 2 | 2026-10-03 | Touch-first SuperTuxKart with glass controls for Ubuntu Touch
+Games | WWW | www.cibersheep | 2 | 2025-11-23 | Low-resolution clone of the game VVVVVV
+Games | Yatzy | yatzy.mike | 2 | 2025-08-29 | Roll five dice to score combinations
+Games | frogger game remake | frogger.cibersheep | 2 | 2024-09-01 | Frogger game remake.
+Games | igelkottsrullen | igelkottsrullen.johanfinn | 2 | 2026-11-21 | Tilt the phone and roll the hedgehog home through the forest
+Games | rotascope | rotascope.cibersheep | 2 | 2026-09-07 | Classic puzzle. Restore the coloured rings rotating the three area pieces.
+Entertainment | Stremio Native (Unofficial) | stremio-native.zzvvmm | 2 | 2026-10-27 | Native Stremio client for Ubuntu Touch
+Entertainment | Stremio UT (WebView) | stremio.jhayproject | 2 | 2026-01-04 | Stremio
+Media & Video | ATRESplayer | atresplayer.bolly | 2 | 2022-12-26 | Aplicación web no oficial de ATRESplayer.
+Games | AGS Player | agsplayer.cibersheep | 1 | 2026-10-25 | Import and play games made with Adventure Game Studio
+Games | Dicenomicon | dicenomicon.cibersheep | 1 | 2025-01-01 | Minimal dice roller
+Games | Dropping Letters | dropletter.xixired | 1 | 2025-07-11 | Tetris like game but with letters
+Games | Gelek Vanilla | gelek-vanilla.cibersheep | 1 | 2024-09-18 | Gelek. Interpreter for text adventure games
+Games | Head over Heels | headoverheels.cibersheep | 1 | 2026-10-29 | The free and open source remake of Jon Ritman and Bernie Drummond's Head over Heels for on Ubuntu Touch
+Games | Hunt the Wumpus | wumpus.cibersheep | 1 | 2024-12-24 | Fire one your 'crooked arrows' through the caves to kill the Wumpus in this text-based adventure game developed by Gregory Yob in 1973
+Games | Interactive Books | interactivebooks.cibersheep | 1 | 2025-01-22 | App to read interactive books based on choices.
+Games | Mastermind | mastermind.alaskalinuxuser | 1 | 2025-11-06 | Yet another clone of the classic Mastermind game
+Games | Neverbore Picross | neverbore.mterry | 1 | 2025-09-04 | Nonogram puzzle game
+Games | Ovi | ovi.alaskalinuxuser | 1 | 2025-11-05 | A virtual pet on your phone.
+Games | Q-turn | qturn.cibersheep | 1 | 2026-08-25 | Quick and unpredictable little game played on a dynamic board
+Games | Qmlmahjongg | qmlmahjongg | 1 | 2026-10-26 | Tile matching game Mahjongg
+Games | RPS | rps.ivoxavier | 1 | 2022-12-14 | Rock Paper Scissors
+Games | Random Creature | randomcreature.cibersheep | 1 | 2024-11-27 | Get a cartoon random creature with this little toy app
+Games | SPDNet | ru.klevvid.spdnet | 1 | 2026-11-03 | Online multiplayer roguelike dungeon crawler
+Games | Search Light Handheld | searchlight.cibersheep | 1 | 2025-11-06 | Retro handheld game. When screen were made of LCD. Simple and addictive
+Games | Silicon Dreams | silicondreams.cibersheep | 1 | 2026-11-02 | The Silicon Dreams trilogy: Snowball, Return to Eden and The Worm in Paradise. A text adventure series by Level 9 Computing.
+Games | Source of Tales Mobile UT | sourcetales.jhayproject | 1 | 2024-02-07 | Source of tales,
+Games | Star Fleet Scramble | sfs.cibersheep | 1 | 2026-11-12 | Tactical fleet duel for two players, point your ships and scramble the enemy fleet
+Games | Sudoku JS fork | sudoku-js.nfsprodriver | 1 | 2023-07-01 | Sudoku game with hints, solver and hyptohesis. (works 100% offline)
+Games | Sweeper Madness | sm.lduboeuf | 1 | 2022-10-18 | Curling game
+Games | Sweeper madness 2 | sm2.lduboeuf | 1 | 2022-10-18 | Curling like game
+Games | The Axolotl Project | axolotl.cibersheep | 1 | 2026-11-01 | As a lowly intern on a high-security lunar research base, you set out to find an escaped test subject before your boss does.
+Games | svampsnitt | svampsnitt.johanfinn | 1 | 2026-11-17 | Slice the mushrooms that fly up from the moss – but never the fly agaric!
+Entertainment | AniList (Unofficial) | anilist.bhdouglass | 1 | 2024-04-27 | Unofficial webapp for AniList
+Entertainment | MyAnimeList (Unofficial) | myanimelist.bhdouglass | 1 | 2024-04-27 | Unofficial webapp for MyAnimeList
+Entertainment | Pop That Wrap! | pop-that-wrap.alaskalinuxuser | 1 | 2025-11-05 | It's not a game and never will be. Just pop that wrap!
+Entertainment | TV guia | tvguia.josele13 | 1 | 2022-12-31 | La programación de Tv en España
+Media & Video | Instagram Unofficial | instagram.unofficial | 1 | 2026-10-01 | Unofficial WebApp for Instagram
+Media & Video | Magma | magma.ahmedadel | 1 | 2026-11-29 | Video and music player powered by libVLC
+Media & Video | Photos for Immich | photos-for-immich.puqsoftware | 1 | 2026-08-18 | Browse, manage, back up and share your photos with Immich on Ubuntu Touch
+Media & Video | Photos for NAS Synology | photos-for-nas-synology.puqsoftware | 1 | 2026-08-18 | Browse, manage, back up and share your photos with Synology Photos on Ubuntu Touch
+Media & Video | RTVE alacarta | rtvealacarta.bolly | 1 | 2022-12-26 | Aplicación web no oficial de RTVE alacarta.
+Media & Video | UTmedia | utmedia.alasaklinuxuser | 1 | 2025-11-06 | An alternative media player for Ubuntu Touch
+Media & Video | reddit unofficial | redditwebapp | 1 | 2026-10-12 | Unofficial WebApp for Reddit
+Games | 10Ten | tenten.csfigu | 0 | 2026-09-01 | game puzzle numbers
+Games | AstroChat | astrochat.bolly | 0 | 2022-12-26 | Aplicación web no oficial del juego educativo AstroChat.
+Games | AstroChat Mujeres Espaciales | astrochatmujeresespaciales.bolly | 0 | 2022-12-26 | Aplicación web no oficial del juego educativo Astrochat Mujeres Espaciales.
+Games | Atari's Adventure | atarisadventure.cibersheep | 0 | 2026-09-23 | A graphical version of the 1977 text adventure Colossal Cave Adventure
+Games | Atari's Berzerk | atarisberzerk.cibersheep | 0 | 2026-09-26 | The classic shooter maze game
+Games | Chess Touch - Satranç UT | chess-touch.bilgiteknik35 | 0 | 2026-10-21 | chess,satranc
+Games | DartCounter | dartcounter-webapp.six | 0 | 2026-07-16 | Bookmark for app.dartcounter.net
+Games | Farkle | farkle.arc676 | 0 | 2026-03-16 | A simple but fun dice game
+Games | GOG.com | gogcom.andus | 0 | 2025-02-19 | An unofficial webapp for GOG.com with small improvements
+Games | Killer sudoku unofficial webapp | fckkiller-sudoku | 0 | 2025-04-21 | killer sudoku webapp unofficial
+Games | Komucade | komucade.miguelthedrmr | 0 | 2025-12-25 | The Kommunity is The Limit
+Games | Latin Defense | bommbomm34.latindefense | 0 | 2026-03-11 | Expand your own Roman Empire!
+Games | Minesweeper-UT | minesweeper-ut.batcastle | 0 | 2026-11-16 | Google Minesweeper Game for Ubuntu Touch
+Games | NFSU2 - Drag Racing | nfsu2.bilgiteknik35 | 0 | 2026-10-26 | nfs2
+Games | NesJs | nesjs.alaskalinuxuser | 0 | 2026-06-08 | A Nintendo Entertainment System emulator written in Javascript.
+Games | Oh, mummy | ohmummy.cibersheep | 0 | 2026-10-27 | Ubuntu Touch port of the 1984 Amstrad CPC arcade game 'Oh Mummy'
+Games | OhSteem | ohsteem.alaskalinuxuser | 0 | 2025-11-06 | Logic game where each row and column must have equal amount of blocks out of 2 colors.
+Games | OpenTTD | openttd.semphris | 0 | 2026-03-25 | (24.04 only) Reimplementation of Transport Tycoon Deluxe with enhancements
+Games | Pyramid 2000 | pyramid2k.cibersheep | 0 | 2026-09-23 | A game of mystery and adventure! Explore the wealth of Egypt's ancient tombs.
+Games | QuickWords | quickwords.ivoxavier | 0 | 2023-02-15 | QuickWords is a game where you input words and theiy are showned randomly. Great for games with other people
+Games | Robotory | robotory.cibersheep | 0 | 2026-11-05 | Tug-of-war for three robots, energy pawns and a dwindling reserve
+Games | SLURPP | slurpp.duskitten | 0 | 2026-08-21 | Simulated Legally Un-Related Paddle Project
+Games | Salsa Beat | salsabeat.pparent | 0 | 2026-04-01 | Feel the rhythm of Salsa!
+Games | Snake SDL Demo | snakedemosdl.jhay | 0 | 2024-09-02 | SDL
+Games | Snakes and Ladders | snakeladder.anmolgarg | 0 | 2026-11-25 | Offline 2-player Snake and Ladder game
+Games | Snakey | snakey.batcastle | 0 | 2026-11-16 | Google Snake Game for Ubuntu Touch
+Games | Trencaclosnic | trencaclosnic.cibersheep | 0 | 2026-11-28 | Tile-matching puzzle game for Ubuntu Touch
+Games | Wander Engine | wander.cibersheep | 0 | 2026-09-02 | A tool for playing Wander non‐deterministic fantasy stories, whose unfolding is affected by decisions made by the reader.
+Games | Wordle en català | wordlecat.cibersheep | 0 | 2025-11-01 | Endevina el mot en sis intents. Cada dia n'hi ha un de nou per endevinar.
+Games | Xonotic Touch | xonotictouch.dixonsolutions | 0 | 2026-11-23 | Xonotic, but for touch devices — play your favourite high-FPS arena shooter from your phone!
+Games | blockfall | blockfall | 0 | 2026-11-17 | A calm falling-block puzzle – fully offline
+Games | dailykillersudoku | dailykillersudoku | 0 | 2025-04-21 | daily killer sudoku game
+Games | h5mota | h5mota.jin | 0 | 2025-11-22 | h5mota
+Games | lantern sudoku | lanternsudoku | 0 | 2026-11-17 | Calm sudoku with hints that explain.
+Games | liChess | lichess-ut.shohag | 0 | 2026-02-23 | Native Lichess Chess Client for Ubuntu Touch
+Games | mi granja | granja | 0 | 2026-09-07 | granja
+Games | moonlight-qt | moonlight-qt | 0 | 2026-07-31 | Moonlight QT on Mir
+Games | muttum | org.muttum.muttum-lomi | 0 | 2026-08-26 | Guess a word in few attempts
+Games | patiens | patiens | 0 | 2026-11-17 | Klondike, done right
+Games | real killersudoku | killersudoku | 0 | 2026-11-21 | Real killersudoku
+Games | tris | tris.meshmi2 | 0 | 2025-08-29 | A popular tris game
+Games | 将棋 | shogi.ow | 0 | 2026-11-26 | USIエンジン対戦・学習モード対応の将棋アプリ / Shogi with bundled USI engines
+Entertainment | CineList | cinelist.jj | 0 | 2025-01-30 | A simple movie app
+Entertainment | Netflix account | netflixaccount.josele13 | 0 | 2023-01-03 | Unoffficial web app of Netflix
+Entertainment | RoyalRoad | royalroad-unofficial.chromiumos-guy | 0 | 2025-11-30 | A Smart (unofficial) RoyalRoad Bookmark.
+Entertainment | Spelunkr TV | spelunkrtv.ut | 0 | 2026-11-24 | 24/7 nostalgic Internet Archive cable TV
+Entertainment | Yelmo | yelmo.josele13 | 0 | 2023-06-25 | Para ir a tu cine favorito
+Media & Video | Dplay | dplay.bolly | 0 | 2022-12-26 | Unofficial Dplay Web App. Different countries | Web App no oficial de Dplay.
+Media & Video | Potkast | potkast.thefoggiest.dev | 0 | 2026-11-28 | A podcast player that fills its playlist automatically (and in the background) when you start it before you leave home in the morning
+Media & Video | Vuhuv TV - Canlı TV ve Radyo | vuhuv-tv.bilgiteknik35 | 0 | 2026-11-01 | canlitv,radyo
+Media & Video | Xwebapp | x.unofficial | 0 | 2026-10-04 | Google Account login is currently unavailable. Please use your email address to log in.
+Media & Video | eMedia Player | emedia.maxperl | 0 | 2026-06-15 | Media Player written in Perl/pEFL
+Media & Video | mitele | mitele.bolly | 0 | 2022-12-26 | Aplicación web no oficial de mitele.
+Media & Video | remoteImage | rimg.frathiemann | 0 | 2026-08-06 | A ssh photo gallery
