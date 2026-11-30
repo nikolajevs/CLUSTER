@@ -14,12 +14,17 @@ touch "$LLM_DIR/HEAD"
 [ -f "$LLM_DIR/server.pid" ] && kill "$(cat "$LLM_DIR/server.pid")" 2>/dev/null && sleep 2
 pkill -x llama-server 2>/dev/null   # never pkill -f: it matches our own shell
 sleep 1
-[ -x "$BIN_DIR/llama-server" ] || { echo "no $BIN_DIR/llama-server"; exit 1; }
-eval "set -- $(cat "$ARGS_FILE")"
-LD_LIBRARY_PATH="$BIN_DIR" nohup "$BIN_DIR/llama-server" "$@" > "$LLM_DIR/server.log" 2>&1 &
-echo $! > "$LLM_DIR/server.pid"
-echo "llama-server started, pid $(cat "$LLM_DIR/server.pid")"
-[ "$MODE" = server ] && exit 0
+RC=0
+if [ -x "$BIN_DIR/llama-server" ]; then
+  eval "set -- $(cat "$ARGS_FILE")"
+  LD_LIBRARY_PATH="$BIN_DIR" nohup "$BIN_DIR/llama-server" "$@" > "$LLM_DIR/server.log" 2>&1 &
+  echo $! > "$LLM_DIR/server.pid"
+  echo "llama-server started, pid $(cat "$LLM_DIR/server.pid")"
+else
+  echo "no $BIN_DIR/llama-server — llama-server skipped"
+  RC=1
+fi
+[ "$MODE" = server ] && exit $RC
 
 # ---- monitor ----
 [ -f "$LLM_DIR/monitor.pid" ] && kill "$(cat "$LLM_DIR/monitor.pid")" 2>/dev/null && sleep 1
