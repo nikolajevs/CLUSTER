@@ -15,7 +15,9 @@ touch "$LLM_DIR/HEAD"
 pkill -x llama-server 2>/dev/null   # never pkill -f: it matches our own shell
 sleep 1
 RC=0
-if [ -x "$BIN_DIR/llama-server" ]; then
+if [ -f "$LLM_DIR/llm.off" ]; then
+  echo "llm.off: llama-server runs on another node (cluster roles) — skipped"
+elif [ -x "$BIN_DIR/llama-server" ]; then
   eval "set -- $(cat "$ARGS_FILE")"
   : > "$LLM_DIR/server.log"
   # Supervisor loop: llama-server exits at once if an --rpc endpoint is not up yet

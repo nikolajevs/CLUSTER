@@ -9,7 +9,7 @@ and an entry in the head's ~/llm/nodes.json:
     {"name": "PC", "host": "127.0.0.1", "port": 9091, "role": "worker", "kind": "pc", "rpc_port": 50110}
 Run: pythonw monitor-pc.py   (or python, to see errors)
 """
-import ctypes, ctypes.wintypes as wt, json, os, re, shutil, subprocess, threading, time
+import ctypes, ctypes.wintypes as wt, json, os, re, shutil, socket, subprocess, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 PORT = 9090
@@ -20,6 +20,61 @@ _lock = threading.Lock()
 LAST = {}
 HIST = {'t': [], 'cpu': [], 'tmax': [], 'mem': [], 'rx': [], 'tx': [], 'tg': []}
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+R = os.path.dirname(os.path.abspath(__file__))      # folder with cluster-pc-loop.cmd, llama-win*, llm-dl
+ROLES = os.path.join(R, 'roles')
+MODEL = os.path.join(R, 'llm-dl', 'qwen7b.gguf')
+
+# ---------- roles (switched from the head's dashboard through the 9091 tunnel) ----------
+# cluster-pc-loop.cmd skips a role while roles\<role>.off exists; llm runs only with roles\llm.on.
+KILL = {'rpc-cpu': "$_.Name -eq 'ggml-rpc-server.exe' -and $_.CommandLine -match '-p 50110'",
+        'rpc-cuda': "$_.Name -eq 'ggml-rpc-server.exe' -and $_.CommandLine -match '-p 50111'",
+        'llm': "$_.Name -eq 'llama-server.exe'"}
+
+def kill_role(role):
+    run(['powershell', '-NoProfile', '-Command',
+         'Get-CimInstance Win32_Process | Where-Object { ' + KILL[role] + ' } | '
+         'ForEach-Object { Stop-Process -Id $_.ProcessId -Force }'], timeout=20)
+
+def flag(name, on):
+    os.makedirs(ROLES, exist_ok=True)
+    p = os.path.join(ROLES, name)
+    if on: open(p, 'w').close()
+    elif os.path.exists(p): os.unlink(p)
+
+def roles_state():
+    ex = lambda n: os.path.exists(os.path.join(ROLES, n))
+    try: args = open(os.path.join(R, 'llm.args')).read().strip()
+    except Exception: args = ''
+    return {'rpc-cpu': not ex('rpc-cpu.off'), 'rpc-cuda': not ex('rpc-cuda.off'), 'llm': ex('llm.on'),
+            'llm_args': args, 'model': MODEL if os.path.exists(MODEL) else None}
+
+def set_roles(d):
+    log = []
+    for role in ('rpc-cpu', 'rpc-cuda'):
+        if role in d:
+            was = not os.path.exists(os.path.join(ROLES, role + '.off'))
+            flag(role + '.off', not d[role])
+            if was and not d[role]: kill_role(role); log.append(role + ' stopped')
+            elif not was and d[role]: log.append(role + ' starts within 10 s')
+    if 'llm' in d:
+        args = (d.get('llm_args') or '').strip()
+        if re.search(r'[&|<>^%"\r\n]', args): raise ValueError('bad llm_args')
+        old = roles_state()
+        if d['llm']:
+            if args and args != old['llm_args']:
+                with open(os.path.join(R, 'llm.args'), 'w') as f: f.write(args + '\n')
+            flag('llm.on', True)
+            if old['llm'] and (args != old['llm_args'] or d.get('restart')): kill_role('llm')
+            log.append('llama-server ' + ('restarting' if old['llm'] else 'starts within 10 s'))
+        else:
+            flag('llm.on', False)
+            if old['llm']: kill_role('llm'); log.append('llama-server stopped')
+    return log
+
+def llm_state():
+    try:
+        s = socket.create_connection(('127.0.0.1', 8080), timeout=1); s.close(); return 'up'
+    except Exception: return 'down'
 
 def run(cmd, timeout=8):
     try:
@@ -93,11 +148,20 @@ def net_bytes():
             return int(nums[0]), int(nums[1])
     return None
 
-def wifi_link():
+def wifi_info():
+    """netsh in any UI language: 'Signal : 87%', 'Receive rate (Mbps) : 433', 'Band : 5 GHz'."""
+    out = {}
     for line in run(['netsh', 'wlan', 'show', 'interfaces']).splitlines():
-        m = re.match(r'\s*\S[^:]*:\s*(\d+)\s*%\s*$', line)   # "Signal : 87%" in any UI language
-        if m: return round(int(m.group(1)) * 0.7)          # % -> 0..70 like /proc/net/wireless
-    return None
+        key, _, val = line.partition(' :')
+        val = val.strip()
+        if 'pct' not in out and re.fullmatch(r'\d+\s*%', val): out['pct'] = int(val.rstrip('% '))
+        elif 'speed' not in out and 'Mbps' in key and re.fullmatch(r'[\d.]+', val): out['speed'] = round(float(val))
+        elif 'band' not in out and re.fullmatch(r'[\d.]+\s*GHz', val): out['band'] = val.replace('GHz', 'ГГц')
+    return out or None
+
+def wifi_link():
+    w = wifi_info() or {}
+    return round(w['pct'] * 0.7) if 'pct' in w else None   # % -> 0..70 like /proc/net/wireless
 
 def disk():
     try:
@@ -125,7 +189,9 @@ def sample_loop():
                                 'rx_mb': nb[0] // 2**20, 'tx_mb': nb[1] // 2**20}
             if now - slow['ts'] > 10:      # slower probes every ~10 s
                 pl = procs()
-                slow.update(ts=now, procs=pl[:6], wifi=wifi_link(), disk=disk(),
+                wi = wifi_info() or {}
+                slow.update(ts=now, procs=pl[:6], wifi=round(wi['pct'] * 0.7) if 'pct' in wi else None,
+                            wifi_info=wi or None, disk=disk(),
                             rpc=sum(1 for x in pl if x['name'].lower() in ('ggml-rpc-server', 'rpc-server')))
             g = gpu()
             temps = [{'zone': 'GPU', 'c': g['temp']}] if g and g.get('temp') is not None else []
@@ -133,8 +199,8 @@ def sample_loop():
             d = {'ts': time.strftime('%H:%M:%S'), 'cpu': cpu, 'cores': [], 'cores_kind': 'load',
                  'freq': [None, None], 'load': [], 'uptime_h': round(k32.GetTickCount64() / 3.6e6, 1),
                  'temps': temps, 'mem': m, 'bat': battery(), 'procs': slow['procs'],
-                 'llama': {'state': 'down'}, 'rpc': 'up' if slow['rpc'] else 'down', 'rpc_count': slow['rpc'],
-                 'net': net, 'wifi_link': slow['wifi'], 'disk': slow['disk'], 'gpu': g, 'enabled': True,
+                 'llama': {'state': llm_state()}, 'roles': roles_state(), 'rpc': 'up' if slow['rpc'] else 'down', 'rpc_count': slow['rpc'],
+                 'net': net, 'wifi_link': slow['wifi'], 'wifi': slow['wifi_info'], 'disk': slow['disk'], 'gpu': g, 'enabled': True,
                  'self': {'name': os.environ.get('COMPUTERNAME', 'PC'), 'role': 'worker',
                           'host': '127.0.0.1', 'mode': 'windows'}}
             with _lock:
@@ -150,6 +216,21 @@ def sample_loop():
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def do_POST(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            d = json.loads(self.rfile.read(n).decode() or '{}')
+            if self.path.split('?')[0] != '/roles': raise ValueError('not found')
+            res = {'ok': True, 'log': set_roles(d), 'roles': roles_state()}
+        except Exception as e:
+            res = {'ok': False, 'error': str(e)}
+        body = json.dumps(res).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         with _lock:
             body = json.dumps({**LAST, 'hist': HIST}).encode()
