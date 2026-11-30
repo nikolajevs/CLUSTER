@@ -68,9 +68,30 @@ print(new)
 PY
 }
 
+# Crash-loop guard. When the model does not fit in RAM, Android's LMK kills all of Termux during
+# the load; Termux is reopened (PC usb role / ensure-head.sh), llama-server starts again and is
+# killed again. 3 starts within 15 min with no healthy model since (~/llm/llm.ok, touched by the
+# monitor) -> llm.crashloop: llama-server is not started, only the monitor, which shows it and
+# offers rollback. Restart / Apply in the monitor clears it.
+crash_guard() {
+  [ -f "$LLM_DIR/llm.crashloop" ] && return 1
+  now=$(date +%s)
+  ok=$(stat -c %Y "$LLM_DIR/llm.ok" 2>/dev/null || echo 0)
+  { tail -n 4 "$LLM_DIR/llm.starts" 2>/dev/null; echo "$now"; } > "$LLM_DIR/llm.starts.tmp"
+  mv "$LLM_DIR/llm.starts.tmp" "$LLM_DIR/llm.starts"
+  n=$(awk -v t=$((now - 900)) -v ok="$ok" '$1 > t && $1 > ok' "$LLM_DIR/llm.starts" | wc -l)
+  if [ "$n" -ge 3 ]; then
+    echo "$now $n" > "$LLM_DIR/llm.crashloop"
+    return 1
+  fi
+  return 0
+}
+
 RC=0
 if [ -f "$LLM_DIR/llm.off" ]; then
   echo "llm.off: llama-server runs on another node (cluster roles) — skipped"
+elif ! crash_guard; then
+  echo "llm.crashloop: llama-server died on start 3 times in 15 min (out of memory?) — skipped; see the monitor"
 elif [ -x "$BIN_DIR/llama-server" ]; then
   : > "$LLM_DIR/server.log"
   # Supervisor loop: llama-server exits at once if an --rpc endpoint is not up yet
