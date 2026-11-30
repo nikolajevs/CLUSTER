@@ -100,6 +100,9 @@ def head_server(cmd):
         return True, ''
     if not os.path.exists(START_HEAD):
         return False, 'нет ~/llm/start-head.sh'
+    for f in ('llm.crashloop', 'llm.starts'):         # an explicit restart / Apply overrides the crash-loop guard
+        try: os.unlink(os.path.expanduser('~/llm/' + f))
+        except OSError: pass
     if not os.path.exists(SERVER_ARGS):
         head_args_set(head_args_get())
     r = subprocess.run(['sh', START_HEAD, 'server'], capture_output=True, text=True, timeout=30)
@@ -893,6 +896,7 @@ def gguf_info(path):
     return info
 
 # ---------- role switch progress: every step of Apply / restart, until the model really answers ----------
+START_T = time.time()
 SWITCH = {'state': 'idle', 'title': None, 'steps': [], 'started': None, 'ended': None, 'rollback': None}
 STEP_LABELS = {'pc': 'ПК: rpc-server', 'stop': 'Остановка старого llama-server', 'start': 'Запуск llama-server',
                'p_stop': 'Телефон: остановка llama-server', 'p_rpc': 'Телефон: rpc-server', 'pc_llm': 'ПК: запуск llama-server (CUDA)',
@@ -997,15 +1001,63 @@ def cfg_desc(c):
     else: w = '📱 голова' + ''.join(x for k, x in (('pc_cuda', ' + 💻 GPU'), ('pc_cpu', ' + 💻 CPU')) if c.get(k))
     return f"{w}, -c {c.get('ctx')}, KV {c.get('kv') or 'f16'}, -ngl {c.get('ngl')}" + (f", -ts {c['ts']}" if c.get('ts') else '')
 
-def apply_config(c, log):
+def start_apply(d, title_note=None):
+    """Validate a roles config (or {'rollback': true}) and apply it in the background. Error text or None."""
+    old = cfg_load()
+    if d.get('rollback'):                  # back to the last config that loaded and answered
+        try:
+            with open(CLUSTER_GOOD) as f: d = json.load(f)
+        except Exception: return 'нет сохранённой рабочей конфигурации'
+    c = {**old, **{k: d[k] for k in CFG_DEFAULT if k in d}}
+    for k in ('pc_cuda', 'pc_cpu', 'phone_rpc'): c[k] = bool(c[k])
+    for k in CFG_TEXT: c[k] = str(c.get(k) or '').strip()
+    if not c['kv']: c['kv'] = 'f16'
+    if not c['fa']: c['fa'] = 'auto'
+    bad = cfg_check(c)
+    if bad: return 'неверное поле: ' + bad
+    with _lock:
+        if NODE_ACTION['state'] == 'running': return 'busy'
+        NODE_ACTION.update(state='running', log=[], action='roles', host='cluster', rc=None)
+    if not os.path.exists(CLUSTER_GOOD) and SWITCH['state'] != 'failed' and not os.path.exists(os.path.expanduser('~/llm/llm.crashloop')):
+        cfg_save(CLUSTER_GOOD, old)            # first Apply: what runs now is the known-good one
+    cfg_save(CLUSTER_CFG, c)
+    def work():
+        def log(x):
+            with _lock: NODE_ACTION['log'].append(x)
+        if title_note: log(title_note)
+        try: rc = apply_config(c, log, title_note)
+        except Exception as e: log('ошибка: ' + str(e)); rc = 1
+        if rc == 0: cfg_save(CLUSTER_GOOD, c)
+        else:
+            good = safe(lambda: json.load(open(CLUSTER_GOOD)), None)
+            if good and cfg_desc(good) != cfg_desc(c): SWITCH['rollback'] = cfg_desc(good)
+        sw_end(rc == 0)
+        with _lock: NODE_ACTION.update(state='done' if rc == 0 else 'failed', rc=rc)
+    threading.Thread(target=work, daemon=True).start()
+    return None
+
+def crashloop_autofix():
+    """llm.crashloop with a different known-good config: switch back to it on its own, once per crash loop
+    (nobody may be watching, and the phone is useless meanwhile)."""
+    p = os.path.expanduser('~/llm/llm.crashloop')
+    t = read(p) or ''
+    if not t or 'auto' in t: return
+    info = crashloop_info() or {}
+    if not info.get('good'): return
+    with open(p, 'a') as f: f.write(' auto\n')
+    start_apply({'rollback': True}, 'Автооткат: модель падала при запуске — вернул рабочую конфигурацию')
+
+def apply_config(c, log, title=None):
     """Bring phone + PC to the roles in c. Returns 0 on success (model loaded and answering)."""
     pc_ok = pc_node() is not None
     if c['llm_host'] == 'phone':
-        sw_begin('Голова — телефон', (['pc'] if pc_ok else []) + ['stop', 'start', 'load', 'check'])
+        sw_begin(title or 'Голова — телефон', (['pc'] if pc_ok else []) + ['stop', 'start', 'load', 'check'])
         if pc_ok:
-            sw_step('pc', 'run', 'rpc-cuda ' + ('вкл' if c['pc_cuda'] else 'выкл') + ', rpc-cpu ' + ('вкл' if c['pc_cpu'] else 'выкл'))
+            sw_step('pc', 'run', ', '.join(k for k, f in (('rpc-cuda', 'pc_cuda'), ('rpc-cpu', 'pc_cpu')) if c[f]) or 'rpc-server не нужны')
             try:
-                r = pc_call('/roles', {'llm': False, 'rpc-cuda': bool(c['pc_cuda']), 'rpc-cpu': bool(c['pc_cpu'])})
+                # only switch needed rpc-servers on, never off: an unused one costs nothing (memory is
+                # allocated per client) and keeps rollback fast and the weight cache warm
+                r = pc_call('/roles', {'llm': False, **{k: True for k, f in (('rpc-cuda', 'pc_cuda'), ('rpc-cpu', 'pc_cpu')) if c[f]}})
                 log('ПК: ' + (', '.join(r.get('log') or []) or 'без изменений') if r.get('ok') else 'ПК: ' + r.get('error', '?'))
                 if not r.get('ok'): sw_step('pc', 'fail', r.get('error', '?')); return 1
                 if c['pc_cuda'] or c['pc_cpu']:
@@ -1028,7 +1080,7 @@ def apply_config(c, log):
         log('модель ' + ('загружена и отвечает' if ok else 'не готова'))
         return 0 if ok else 1
     # PC is head
-    sw_begin('Голова — ПК', ['p_stop', 'p_rpc', 'pc_llm', 'relay', 'load', 'check'])
+    sw_begin(title or 'Голова — ПК', ['p_stop', 'p_rpc', 'pc_llm', 'relay', 'load', 'check'])
     if not pc_ok: log('ПК нет в nodes.json'); sw_step('p_stop', 'fail', 'ПК нет в nodes.json'); return 1
     sw_step('p_stop', 'run')
     open(LLM_OFF, 'w').close()
@@ -1159,6 +1211,7 @@ def links_loop():
                 LINKS['event'] = time.strftime('%H:%M:%S') + ' USB пропал — llama-server перезапущен через Wi-Fi'
                 head_server('restart')
             links_cache(a, now)
+            if head and now - START_T > 30: crashloop_autofix()
             if head and head_mode() == 'termux' and now - LINKS.get('sshd_at', 0) > 60:
                 LINKS['sshd_at'] = now        # sshd carries the Wi-Fi tunnels; bring it back if it died
                 if subprocess.run(['pgrep', '-x', 'sshd'], capture_output=True, timeout=5).returncode == 1:
@@ -1218,6 +1271,21 @@ def device_name():
     except Exception: pass
     return n or socket.gethostname()
 
+def crashloop_info():
+    t = (read(os.path.expanduser('~/llm/llm.crashloop')) or '').split()
+    if not t: return None
+    good = safe(lambda: json.load(open(CLUSTER_GOOD)), None)
+    cur = safe(cfg_load, {}) or {}
+    return {'at': time.strftime('%H:%M', time.localtime(int(t[0]))), 'starts': int(t[1]) if len(t) > 1 else 3,
+            'cfg': cfg_desc(cur), 'good': cfg_desc(good) if good and cfg_desc(good) != cfg_desc(cur) else None}
+
+_ok = {'t': 0}
+def mark_llm_ok(ll):
+    """Touch ~/llm/llm.ok while the model answers: start-head.sh's crash-loop guard counts from it."""
+    if ll.get('state') == 'up' and time.time() - _ok['t'] > 60:
+        _ok['t'] = time.time()
+        with open(os.path.expanduser('~/llm/llm.ok'), 'w') as f: f.write(str(int(_ok['t'])))
+
 def sample_loop():
     global LAST
     prev_cpu = cpu_times(); prev_net = net_counters(); prev_t = time.time()
@@ -1236,6 +1304,7 @@ def sample_loop():
                           'tx_kbs': round((c['tx'] - p['tx']) / 1024 / dt, 1),
                           'rx_mb': c['rx'] // 2**20, 'tx_mb': c['tx'] // 2**20}
             tp = safe(temps, []); m = safe(mem, {}); ll = safe(llama_stats, {'state': '?'})
+            if os.path.exists(os.path.expanduser('~/llm/HEAD')): safe(lambda: mark_llm_ok(ll), None)
             tg = None
             mm = ll.get('m') or {}
             gen = mm.get('tokens_predicted_total'); gsec = mm.get('tokens_predicted_seconds_total')
@@ -1257,6 +1326,7 @@ def sample_loop():
                  'server': safe(server_info, None),
                  'cluster': safe(cfg_load, None) if os.path.exists(os.path.expanduser('~/llm/HEAD')) else None,
                  'watchdog': dict(WATCH),
+                 'crashloop': safe(crashloop_info, None),
                  'model_info': safe(lambda: gguf_info((cfg_load() or {}).get('model_phone')), None) if os.path.exists(os.path.expanduser('~/llm/HEAD')) else None,
                  'links': links_view() if os.path.exists(os.path.expanduser('~/llm/HEAD')) and pc_node() else None}
         except Exception as e:
@@ -1617,7 +1687,7 @@ function memPlan(c){const d=D||{},mi=d.model_info;if(!mi||!mi.n_layer)return nul
 const nodes=allNodes(d),me=nodes[0],pc=nodes.find(n=>n.kind==='pc')||{},g=pc.gpu||{};
 const n=mi.n_layer,ctx=+c.ctx||2048,kv=n*mi.kv_elems*ctx*(KVB[c.kv]||2)/2**20;
 const mb=c.llm_host==='pc'&&(pc.roles||{}).model_mb||mi.mb,lay=mb*0.86,emb=mb*0.07;
-const PH={name:'📱 телефон',budget:me.mem_total?me.mem_total-2200:null,buf:400},
+const PH={name:'📱 телефон',budget:me.mem_total?me.mem_total-1900:null,buf:400},  /* Note 8: ~3.8 GB MemAvailable idle, LMK kills Termux near that */
 GPU={name:'💻 ПК GPU (VRAM)',budget:g.mem_total?g.mem_total-150:null,buf:450+Math.round(0.006*ctx)},  /* CUDA context + compute buffer, calibrated on 32k: ~3.85 GB real */
 PCR={name:'💻 ПК RAM',budget:pc.mem_total?Math.round(pc.mem_total*0.6):null,buf:300};
 const ngl=Math.min(+c.ngl||0,n)/n,ts=(c.ts||'').split(',').map(Number).filter(x=>x>=0&&!isNaN(x));
@@ -1699,7 +1769,13 @@ $('links').innerHTML=h;const n=Math.max((L.usb.hist||[]).length,(L.wifi.hist||[]
 chart($('linkch'),{series:[{data:L.usb.hist||[],color:css('--ok'),name:'USB'},{data:L.wifi.hist||[],color:css('--accent'),name:'Wi-Fi'}],labels:Array.from({length:n},(_,i)=>'−'+((n-1-i)*5)+' с'),minMax:20,unit:'мс'});}
 const SWIC={ok:'✓',fail:'✕',skip:'–',pending:'',run:''};let SWHIDE=null;
 function mmss(s){return s==null?'':Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
-function swRender(d){const w=d.switch||{},box=$('swbox');
+function swRender(d){const w=d.switch||{},box=$('swbox'),cl=d.crashloop;
+if(cl&&w.state!=='running'){box.style.display='';box.className='card bad';
+box.innerHTML=`<h3 style="text-transform:none;letter-spacing:0;font-size:14px">🛑 Модель не запускается — автозапуск остановлен<span class="spacer"></span><span class="muted num">${esc(cl.at)}</span></h3>
+<div class="small">llama-server ${cl.starts} раза подряд погиб при загрузке (Android убивал Termux — почти наверняка не хватает памяти телефона). Чтобы телефон не зависал в цикле, модель больше не запускается сама.</div>
+<div class="small muted" style="margin-top:6px">Сейчас: ${esc(cl.cfg)}</div>
+<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">${cl.good?`<button class="btn primary sm" onclick="rollback()">↩ Вернуть рабочую конфигурацию</button><span class="muted small">${esc(cl.good)}</span>`:''}<button class="btn sm" onclick="headAct('restart')">↻ Попробовать снова</button></div>`;
+$('rapply').disabled=false;return;}
 const show=w.state==='running'||((w.state==='done'||w.state==='failed')&&w.ended&&SWHIDE!==w.started&&Date.now()/1000-w.ended<120);
 box.style.display=show?'':'none';if(!show)return;
 const st=w.steps||[],done=st.filter(x=>x.state==='ok'||x.state==='skip').length,run=w.state==='running';
@@ -1875,43 +1951,8 @@ class H(BaseHTTPRequestHandler):
             threading.Thread(target=node_action_worker, args=(node, action), daemon=True).start()
             self._send(json.dumps({'ok': True, 'action': action}), 'application/json')
         elif p == '/cluster-config':
-            old = cfg_load()
-            if d.get('rollback'):                  # back to the last config that loaded and answered
-                try:
-                    with open(CLUSTER_GOOD) as f: d = json.load(f)
-                except Exception:
-                    self._send(json.dumps({'ok': False, 'error': 'нет сохранённой рабочей конфигурации'}), 'application/json')
-                    return
-            c = {**old, **{k: d[k] for k in CFG_DEFAULT if k in d}}
-            for k in ('pc_cuda', 'pc_cpu', 'phone_rpc'): c[k] = bool(c[k])
-            for k in CFG_TEXT: c[k] = str(c.get(k) or '').strip()
-            if not c['kv']: c['kv'] = 'f16'
-            if not c['fa']: c['fa'] = 'auto'
-            bad = cfg_check(c)
-            if bad:
-                self._send(json.dumps({'ok': False, 'error': 'неверное поле: ' + bad}), 'application/json')
-                return
-            with _lock:
-                if NODE_ACTION['state'] == 'running':
-                    self._send(json.dumps({'ok': False, 'error': 'busy'}), 'application/json')
-                    return
-                NODE_ACTION.update(state='running', log=[], action='roles', host='cluster', rc=None)
-            if not os.path.exists(CLUSTER_GOOD) and SWITCH['state'] != 'failed':
-                cfg_save(CLUSTER_GOOD, old)            # first Apply: what runs now is the known-good one
-            cfg_save(CLUSTER_CFG, c)
-            def work():
-                def log(x):
-                    with _lock: NODE_ACTION['log'].append(x)
-                try: rc = apply_config(c, log)
-                except Exception as e: log('ошибка: ' + str(e)); rc = 1
-                if rc == 0: cfg_save(CLUSTER_GOOD, c)
-                else:
-                    good = safe(lambda: json.load(open(CLUSTER_GOOD)), None)
-                    if good and cfg_desc(good) != cfg_desc(c): SWITCH['rollback'] = cfg_desc(good)
-                sw_end(rc == 0)
-                with _lock: NODE_ACTION.update(state='done' if rc == 0 else 'failed', rc=rc)
-            threading.Thread(target=work, daemon=True).start()
-            self._send(json.dumps({'ok': True}), 'application/json')
+            err = start_apply(d)
+            self._send(json.dumps({'ok': not err, **({'error': err} if err else {})}), 'application/json')
         elif p == '/head-action':
             action = d.get('action')
             if action not in ('restart', 'stop'):
