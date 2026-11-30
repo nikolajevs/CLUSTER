@@ -692,6 +692,8 @@ def server_info():
             'model': re.split(r'[\\/]', model)[-1] if model else None,
             'ngl': opt('-ngl') or opt('--n-gpu-layers'), 'ts': opt('-ts') or opt('--tensor-split'),
             'ctx': opt('-c') or opt('--ctx-size'), 'threads': opt('-t') or opt('--threads'),
+            'kv': opt('-ctk') or opt('--cache-type-k') or 'f16', 'fa': opt('-fa') or opt('--flash-attn'),
+            'np': opt('-np') or opt('--parallel'),
             'rpc': rpc_list(line), 'args': line.strip()[-400:]}
 
 # ---------- cluster roles: who runs llama-server (head) and who serves RPC (workers) ----------
@@ -704,21 +706,36 @@ LLM_OFF = os.path.expanduser('~/llm/llm.off')         # start-head.sh skips llam
 PHONE_RPC_PORT = 50100                                 # MIUI blocks 50052-50053
 PC_RPC = {'pc_cuda': '127.0.0.1:50111', 'pc_cpu': '127.0.0.1:50110'}
 CFG_DEFAULT = {'llm_host': 'phone', 'pc_cuda': True, 'pc_cpu': True, 'phone_rpc': False,
-               'ngl': '99', 'ts': '13,7', 'ctx': '2048', 'threads': '2', 'model_phone': None}
-CFG_NUM = {'ngl': r'\d{1,3}', 'ctx': r'\d{3,6}', 'threads': r'\d{1,2}', 'ts': r'(\d+(\.\d+)?)(,\d+(\.\d+)?){0,7}|'}
+               'ngl': '99', 'ts': '13,7', 'ctx': '2048', 'threads': '2', 'model_phone': None,
+               'kv': 'f16', 'fa': 'auto', 'np': ''}
+CFG_NUM = {'ngl': r'\d{1,3}', 'ctx': r'\d{3,6}', 'threads': r'\d{1,2}', 'ts': r'(\d+(\.\d+)?)(,\d+(\.\d+)?){0,7}|',
+           'kv': r'f16|q8_0|q4_0', 'fa': r'on|off|auto', 'np': r'\d{1,2}|'}
+CFG_TEXT = ('ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np')
+
+def args_to_cfg(line):
+    """llama-server args -> the cfg fields they set (short or long flag forms)."""
+    def opt(*fl):
+        for f in fl:
+            m = re.search(r'(?:^|\s)' + re.escape(f) + r'\s+(\S+)', line)
+            if m: return m.group(1)
+        return None
+    eps = rpc_list(line)
+    out = {'pc_cuda': PC_RPC['pc_cuda'] in eps, 'pc_cpu': PC_RPC['pc_cpu'] in eps,
+           'ngl': opt('-ngl', '--n-gpu-layers', '--gpu-layers'), 'ts': opt('-ts', '--tensor-split') or '',
+           'ctx': opt('-c', '--ctx-size'), 'threads': opt('-t', '--threads'), 'model_phone': opt('-m', '--model'),
+           'kv': opt('-ctk', '--cache-type-k') or 'f16', 'fa': opt('-fa', '--flash-attn') or 'auto',
+           'np': opt('-np', '--parallel') or ''}
+    if re.search(r'(?:^|\s)(-fa|--flash-attn)(\s+-|\s*$)', line): out['fa'] = 'on'   # bare -fa (old syntax)
+    return {k: v for k, v in out.items() if v is not None}
 
 def cfg_load():
     c = dict(CFG_DEFAULT)
     try:
         with open(CLUSTER_CFG) as f: c.update(json.load(f))
-    except Exception:
-        # first run: take the current llama-server args as the starting point
-        line = head_args_get()
-        opt = lambda f: (lambda m: m.group(1) if m else None)(re.search(r'(?:^|\s)' + f + r'\s+(\S+)', line))
-        eps = rpc_list(line)
-        c.update(pc_cuda=PC_RPC['pc_cuda'] in eps, pc_cpu=PC_RPC['pc_cpu'] in eps,
-                 ngl=opt('-ngl') or c['ngl'], ts=opt('-ts') or '', ctx=opt('-c') or c['ctx'],
-                 threads=opt('-t') or c['threads'], model_phone=opt('-m'))
+    except Exception: pass
+    # phone head: server.args is the truth (it may be edited by hand), so the panel shows what runs
+    if c['llm_host'] == 'phone' and os.path.exists(os.path.expanduser('~/llm/HEAD')):
+        c.update(args_to_cfg(head_args_get()))
     if not c.get('model_phone'): c['model_phone'] = '$HOME/llm/qwen3b.gguf'
     return c
 
@@ -744,12 +761,22 @@ def pc_call(path, body=None, timeout=30):
 def phone_args(c):
     eps = [PC_RPC[k] for k in ('pc_cuda', 'pc_cpu') if c.get(k)]
     a = f"-m {c['model_phone']} --host 0.0.0.0 --port 8080 -t {c['threads']} -c {c['ctx']} -ngl {c['ngl']}"
+    a += kv_args(c)
     if c.get('ts') and eps: a += f" -ts {c['ts']}"
     if eps: a += ' --rpc ' + ','.join(eps)
     return a + ' --metrics'
 
+def kv_args(c):
+    """Context memory flags. A quantized V cache needs flash attention, so it forces -fa on."""
+    kv = c.get('kv') or 'f16'; fa = c.get('fa') or 'auto'
+    if kv != 'f16': fa = 'on'
+    a = f' -fa {fa}' if fa != 'auto' else ''
+    if kv != 'f16': a += f' -ctk {kv} -ctv {kv}'
+    if c.get('np'): a += f" -np {c['np']}"
+    return a
+
 def pc_args(c, model):
-    a = f'-m {model} --host 127.0.0.1 --port 8080 -c {c["ctx"]} -ngl {c["ngl"]}'
+    a = f'-m {model} --host 127.0.0.1 --port 8080 -c {c["ctx"]} -ngl {c["ngl"]}' + kv_args(c)
     if c.get('phone_rpc'):
         if c.get('ts'): a += f" -ts {c['ts']}"
         a += f' --rpc {lan_ip_to("192.168.8.1")}:{PHONE_RPC_PORT}'
@@ -1071,6 +1098,8 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
 .chk.dis{opacity:.4;pointer-events:none}
 .fields{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .fields label{font-size:11px;color:var(--muted)}
+.fields select{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:6px 4px;font:inherit;font-size:13px}
+.fields input:disabled{opacity:.7}
 .fields input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:6px 8px;font:inherit;font-size:13px}
 .presets{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
 .sub{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
@@ -1109,6 +1138,15 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
         <div><label>-ts доли</label><input id="f_ts" placeholder="13,7"></div>
         <div><label>-c контекст</label><input id="f_ctx" inputmode="numeric"></div>
         <div><label>-t потоки 📱</label><input id="f_threads" inputmode="numeric"></div>
+        <div><label>KV-кэш</label><select id="f_kv"><option value="f16">f16 (полный)</option><option value="q8_0">q8_0 (½)</option><option value="q4_0">q4_0 (¼)</option></select></div>
+        <div><label>flash attn</label><select id="f_fa"><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select></div>
+        <div><label>-np слоты</label><input id="f_np" inputmode="numeric" placeholder="авто"></div>
+        <div><label>на слот</label><input id="f_slot" disabled></div>
+      </div>
+      <div class="presets" style="margin:8px 0 0">
+        <span class="muted small" style="align-self:center">контекст:</span>
+        <button class="btn sm" onclick="setCtx(2048)">2k</button><button class="btn sm" onclick="setCtx(8192)">8k</button>
+        <button class="btn sm" onclick="setCtx(16384)">16k</button><button class="btn sm" onclick="setCtx(32768)">32k</button>
       </div>
     </div>
     <div><div class="sub">Воркеры (RPC)</div>
@@ -1247,8 +1285,10 @@ const PRESETS=[
  ['💻 один (CUDA)',{llm_host:'pc',phone_rpc:false,ngl:'20',ts:''}],
  ['💻 + 📱',{llm_host:'pc',phone_rpc:true,ngl:'99',ts:'3,1'}]];
 function rolesInit(c){if(RDIRTY||!c)return;RC={...c};
-['ngl','ts','ctx','threads'].forEach(k=>$('f_'+k).value=RC[k]??'');['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>$('f_'+k).checked=!!RC[k]);rolesView();}
-function rolesRead(){['ngl','ts','ctx','threads'].forEach(k=>RC[k]=$('f_'+k).value.trim());['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>RC[k]=$('f_'+k).checked);}
+['ngl','ts','ctx','threads','kv','fa','np'].forEach(k=>$('f_'+k).value=RC[k]??'');['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>$('f_'+k).checked=!!RC[k]);rolesView();}
+function rolesRead(){['ngl','ts','ctx','threads','kv','fa','np'].forEach(k=>RC[k]=$('f_'+k).value.trim());['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>RC[k]=$('f_'+k).checked);}
+function setCtx(v){$('f_ctx').value=v;if(v>8192&&$('f_kv').value==='f16')$('f_kv').value='q8_0';if(v>8192&&!$('f_np').value)$('f_np').value='1';RDIRTY=true;rolesView();}
+function kvTxt(){const fa=RC.kv!=='f16'?'on':RC.fa;return (fa!=='auto'?' -fa '+fa:'')+(RC.kv!=='f16'?' -ctk '+RC.kv+' -ctv '+RC.kv:'')+(RC.np?' -np '+RC.np:'');}
 function setHost(h){RC.llm_host=h;RDIRTY=true;rolesView();}
 function preset(i){Object.assign(RC,PRESETS[i][1]);RDIRTY=true;['ngl','ts'].forEach(k=>$('f_'+k).value=RC[k]);['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>{if(k in PRESETS[i][1])$('f_'+k).checked=!!RC[k]});rolesView();}
 function rolesView(){if(!RC)return;const ph=RC.llm_host==='phone';
@@ -1256,9 +1296,11 @@ document.querySelectorAll('#roles .opt').forEach(b=>b.classList.toggle('on',b.da
 $('c_pc_cuda').classList.toggle('dis',!ph);$('c_pc_cpu').classList.toggle('dis',!ph);$('c_phone_rpc').classList.toggle('dis',ph);
 rolesRead();
 const eps=[RC.pc_cuda&&'127.0.0.1:50111 (ПК GPU)',RC.pc_cpu&&'127.0.0.1:50110 (ПК CPU)'].filter(Boolean);
-let pv;if(ph){pv='📱 llama-server -t '+RC.threads+' -c '+RC.ctx+' -ngl '+RC.ngl+(RC.ts&&eps.length?' -ts '+RC.ts:'')+(eps.length?'\n   --rpc '+eps.join(', '):'\n   (без RPC, только телефон)');
+const np=+RC.np||(RC.np===''?4:1);$('f_slot').value=RC.ctx?Math.floor(+RC.ctx/np).toLocaleString('ru')+(RC.np?'':' (np=4?)'):'';
+if(RC.kv!=='f16')$('f_fa').value='on';
+let pv;if(ph){pv='📱 llama-server -t '+RC.threads+' -c '+RC.ctx+' -ngl '+RC.ngl+kvTxt()+(RC.ts&&eps.length?' -ts '+RC.ts:'')+(eps.length?'\n   --rpc '+eps.join(', '):'\n   (без RPC, только телефон)');
 pv+='\n💻 '+([RC.pc_cuda&&'rpc-cuda',RC.pc_cpu&&'rpc-cpu'].filter(Boolean).join(' + ')||'ничего');}
-else{pv='💻 llama-server (CUDA) -c '+RC.ctx+' -ngl '+RC.ngl+(RC.phone_rpc&&RC.ts?' -ts '+RC.ts:'')+(RC.phone_rpc?'\n   --rpc телефон:50100':'')+'\n📱 '+(RC.phone_rpc?'rpc-server :50100 -t '+RC.threads:'только монитор')+', чат :8080 → ПК';}
+else{pv='💻 llama-server (CUDA) -c '+RC.ctx+' -ngl '+RC.ngl+kvTxt()+(RC.phone_rpc&&RC.ts?' -ts '+RC.ts:'')+(RC.phone_rpc?'\n   --rpc телефон:50100':'')+'\n📱 '+(RC.phone_rpc?'rpc-server :50100 -t '+RC.threads:'только монитор')+', чат :8080 → ПК';}
 $('rprev').textContent=pv;
 $('rhint').textContent=ph?'-ts делит слои между: '+[...(RC.pc_cuda?['ПК GPU']:[]),...(RC.pc_cpu?['ПК CPU']:[]),'телефон'].join(' : '):'-ts делит слои между: ПК GPU'+(RC.phone_rpc?' : телефон':'')+' · модель 4.7 ГБ, VRAM 4 ГБ — без телефона ставь -ngl ~20';
 $('rdirty').textContent=RDIRTY?'есть несохранённые изменения':'';}
@@ -1337,7 +1379,7 @@ $('charts').innerHTML=C.map((c,i)=>`<div class="card"><h3>${c.t}<span class="spa
 C.forEach((c,i)=>chart($('ch'+i),{series:c.s,labels:lbl,max:c.max,minMax:c.minMax,unit:c.u}));
 /* LLM details */
 let l='';
-if(ll.state==='up'){l+=`<div class="kv">`+[['Модель',esc(model||'—')],['Контекст',ll.n_ctx??srv.ctx??'—'],['Слоты',(ll.slots_busy||0)+' / '+(ll.slots_total??'?')],
+if(ll.state==='up'){l+=`<div class="kv">`+[['Модель',esc(model||'—')],['Контекст',(srv.ctx?(+srv.ctx).toLocaleString('ru')+' всего · ':'')+(ll.n_ctx!=null?(+ll.n_ctx).toLocaleString('ru')+' на слот':'—')],['KV-кэш / flash attn',(srv.kv||'f16')+' / '+(srv.fa||'auto')],['Слоты',(ll.slots_busy||0)+' / '+(ll.slots_total??'?')],
 ['Средняя генерация',avg?fmt(avg,2)+' т/с':'—'],['Обработка промпта',pp?fmt(pp,1)+' т/с':'—'],['Запросов в работе',mm.requests_processing??'—'],['Сборка',esc(ll.build||'—')]].map(r=>`<span>${r[0]}</span><span>${r[1]}</span>`).join('')+'</div>';}
 else l+='<div class="empty">llama-server не отвечает на :8080</div>';
 if(d.server){l+=`<div style="margin-top:12px" class="kv">`+[['Запуск',srv.mode==='termux'?'Termux (start-head.sh)':'systemd'],['-ngl / -ts',(srv.ngl??'—')+' / '+(srv.ts??'—')],['Потоки / ctx',(srv.threads??'—')+' / '+(srv.ctx??'—')]].map(r=>`<span>${r[0]}</span><span>${esc(r[1])}</span>`).join('')+'</div>';
@@ -1458,7 +1500,9 @@ class H(BaseHTTPRequestHandler):
         elif p == '/cluster-config':
             c = {**cfg_load(), **{k: d[k] for k in CFG_DEFAULT if k in d}}
             for k in ('pc_cuda', 'pc_cpu', 'phone_rpc'): c[k] = bool(c[k])
-            for k in ('ngl', 'ts', 'ctx', 'threads'): c[k] = str(c[k]).strip()
+            for k in CFG_TEXT: c[k] = str(c.get(k) or '').strip()
+            if not c['kv']: c['kv'] = 'f16'
+            if not c['fa']: c['fa'] = 'auto'
             bad = cfg_check(c)
             if bad:
                 self._send(json.dumps({'ok': False, 'error': 'неверное поле: ' + bad}), 'application/json')
