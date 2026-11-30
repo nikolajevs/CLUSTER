@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Redmi monitor v2: extended dashboard with history graphs, LLM & network stats."""
-import json, os, re, shlex, shutil, subprocess, tempfile, threading, time, socket, urllib.request
+import json, os, re, shlex, shutil, subprocess, tempfile, threading, time, socket, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -646,6 +646,10 @@ def llama_stats():
         d['state'] = 'up'
     except Exception:
         return d
+    try: urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).close()
+    except urllib.error.HTTPError as e:
+        if e.code == 503: d['state'] = 'loading'; return d          # port open, weights still loading
+    except Exception: pass
     slots = http_json('http://127.0.0.1:8080/slots')
     if slots is not None:
         d['slots_total'] = len(slots)
@@ -846,45 +850,152 @@ def relay(on):
             threading.Thread(target=pipe, args=(u, c), daemon=True).start()
     threading.Thread(target=accept, daemon=True).start()
 
+# ---------- role switch progress: every step of Apply / restart, until the model really answers ----------
+SWITCH = {'state': 'idle', 'title': None, 'steps': [], 'started': None, 'ended': None}
+STEP_LABELS = {'pc': 'ПК: rpc-server', 'stop': 'Остановка старого llama-server', 'start': 'Запуск llama-server',
+               'p_stop': 'Телефон: остановка llama-server', 'p_rpc': 'Телефон: rpc-server', 'pc_llm': 'ПК: запуск llama-server (CUDA)',
+               'relay': 'Чат :8080 → ПК', 'load': 'Загрузка модели', 'check': 'Проверочный запрос'}
+
+def sw_begin(title, keys):
+    with _lock:
+        SWITCH.update(state='running', title=title, started=time.time(), ended=None,
+                      steps=[{'key': k, 'label': STEP_LABELS[k], 'state': 'pending', 'detail': '', 't0': None, 't1': None} for k in keys])
+
+def sw_step(key, state=None, detail=None):
+    """state: run | ok | fail | skip; detail: short text shown next to the step."""
+    with _lock:
+        st = next((x for x in SWITCH['steps'] if x['key'] == key), None)
+        if not st: return
+        if state:
+            if state == 'run' and not st['t0']: st['t0'] = time.time()
+            if state in ('ok', 'fail', 'skip'): st['t1'] = time.time()
+            st['state'] = state
+        if detail is not None: st['detail'] = detail
+
+def sw_end(ok):
+    with _lock:
+        for x in SWITCH['steps']:
+            if x['state'] == 'pending': x['state'] = 'skip' if ok else 'pending'
+        SWITCH.update(state='done' if ok else 'failed', ended=time.time())
+
+def sw_view():
+    with _lock: v = json.loads(json.dumps(SWITCH))
+    now = time.time()
+    for x in v['steps']:
+        x['sec'] = round((x['t1'] or now) - x['t0']) if x['t0'] else None
+    v['sec'] = round((v['ended'] or now) - v['started']) if v['started'] else None
+    return v
+
+def link_detail(t0):
+    """After start-head.sh: which link it picked (rpc.active newer than t0)."""
+    for _ in range(15):
+        a = rpc_active()
+        if a and a.get('start', 0) >= int(t0) - 1:
+            if a['link'] == 'none': return 'без RPC'
+            name = {'usb': 'USB', 'wifi': 'Wi-Fi', 'mixed': 'USB + Wi-Fi'}.get(a['link'], a['link'])
+            why = {'auto:cold': ' (холодный кэш весов на ПК)', 'auto:usb-down': ' (USB не отвечает)'}.get(a.get('why'), '')
+            return 'канал ' + name + why
+        time.sleep(1)
+    return ''
+
+def server_log_hint():
+    """Last meaningful line of the head's server.log while the model loads."""
+    t = read(os.path.expanduser('~/llm/server.log')) or ''
+    lines = [l for l in t.splitlines()[-200:] if re.search(r'load_tensors|offload|llama_model_load|RPC|exited|error|failed', l)]
+    if not lines: return ''
+    l = lines[-1].strip()
+    if 'exited' in l: return 'llama-server упал, перезапуск через 10 с'
+    return re.sub(r'^\S*:\s*', '', l)[:90]
+
+def wait_ready(local, timeout=420):
+    """Poll :8080 until the model answers: /health 503 = loading, 200 = loaded; then 1 test token."""
+    sw_step('load', 'run'); t0 = time.time(); seen_exit = (read(os.path.expanduser('~/llm/server.log')) or '').count('exited')
+    while time.time() - t0 < timeout:
+        code = None
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3) as r: code = r.status
+        except urllib.error.HTTPError as e: code = e.code
+        except Exception: code = None
+        el = int(time.time() - t0)
+        if code == 200:
+            sw_step('load', 'ok', f'{el} с'); break
+        hint = server_log_hint() if local else ''
+        if local and (read(os.path.expanduser('~/llm/server.log')) or '').count('exited') > seen_exit:
+            hint = 'llama-server упал, цикл перезапускает его'
+        sw_step('load', None, (f'{el} с · ' if el else '') + ('загружается' if code == 503 else 'ждём llama-server') + (' · ' + hint if hint else ''))
+        time.sleep(2)
+    else:
+        sw_step('load', 'fail', f'не загрузилась за {timeout // 60} мин'); return False
+    sw_step('check', 'run'); t1 = time.time()
+    try:
+        req = urllib.request.Request('http://127.0.0.1:8080/completion',
+              data=json.dumps({'prompt': 'Hi', 'n_predict': 1, 'cache_prompt': False}).encode(),
+              headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=120) as r: ok = r.status == 200
+    except Exception: ok = False
+    if ok: WATCH['tokens'] += 1                       # not chat activity (see links_cache)
+    sw_step('check', 'ok' if ok else 'fail', f'{time.time() - t1:.1f} с' if ok else 'нет ответа')
+    return ok
+
 def apply_config(c, log):
-    """Bring phone + PC to the roles in c. Returns 0 on success."""
+    """Bring phone + PC to the roles in c. Returns 0 on success (model loaded and answering)."""
     pc_ok = pc_node() is not None
     if c['llm_host'] == 'phone':
+        sw_begin('Голова — телефон', (['pc'] if pc_ok else []) + ['stop', 'start', 'load', 'check'])
         if pc_ok:
+            sw_step('pc', 'run', 'rpc-cuda ' + ('вкл' if c['pc_cuda'] else 'выкл') + ', rpc-cpu ' + ('вкл' if c['pc_cpu'] else 'выкл'))
             try:
                 r = pc_call('/roles', {'llm': False, 'rpc-cuda': bool(c['pc_cuda']), 'rpc-cpu': bool(c['pc_cpu'])})
                 log('ПК: ' + (', '.join(r.get('log') or []) or 'без изменений') if r.get('ok') else 'ПК: ' + r.get('error', '?'))
-                if c['pc_cuda'] or c['pc_cpu']: time.sleep(12)      # loops restart rpc-servers every 10 s
+                if not r.get('ok'): sw_step('pc', 'fail', r.get('error', '?')); return 1
+                if c['pc_cuda'] or c['pc_cpu']:
+                    sw_step('pc', None, 'ждём перезапуска rpc-server (12 с)'); time.sleep(12)   # loops restart rpc-servers every 10 s
+                sw_step('pc', 'ok', ', '.join(r.get('log') or []) or 'без изменений')
             except Exception as e:
-                log('ПК недоступен: ' + str(e)); return 1
+                log('ПК недоступен: ' + str(e)); sw_step('pc', 'fail', 'ПК недоступен'); return 1
+        sw_step('stop', 'run')
         relay(False); phone_rpc(False)
         try: os.unlink(LLM_OFF)
         except Exception: pass
         head_args_set(phone_args(c))
         with open(RPC_LINK, 'w') as f: f.write((c.get('link') or 'auto') + '\n')
+        sw_step('stop', 'ok'); sw_step('start', 'run'); t0 = time.time()
         ok, err = head_server('restart')
         log('телефон: llama-server ' + ('перезапущен — модель загружается' if ok else 'ошибка: ' + err))
+        if not ok: sw_step('start', 'fail', err); return 1
+        sw_step('start', 'ok', link_detail(t0) if c.get('pc_cuda') or c.get('pc_cpu') else 'без RPC')
+        ok = wait_ready(True)
+        log('модель ' + ('загружена и отвечает' if ok else 'не готова'))
         return 0 if ok else 1
     # PC is head
-    if not pc_ok: log('ПК нет в nodes.json'); return 1
+    sw_begin('Голова — ПК', ['p_stop', 'p_rpc', 'pc_llm', 'relay', 'load', 'check'])
+    if not pc_ok: log('ПК нет в nodes.json'); sw_step('p_stop', 'fail', 'ПК нет в nodes.json'); return 1
+    sw_step('p_stop', 'run')
     open(LLM_OFF, 'w').close()
-    head_server('stop'); log('телефон: llama-server остановлен')
+    head_server('stop'); log('телефон: llama-server остановлен'); sw_step('p_stop', 'ok')
+    sw_step('p_rpc', 'run')
     if c['phone_rpc']:
-        log('телефон: rpc-server :%d ' % PHONE_RPC_PORT + ('запущен' if phone_rpc(True, c['threads']) else 'нет бинарника'))
+        started = phone_rpc(True, c['threads'])
+        log('телефон: rpc-server :%d ' % PHONE_RPC_PORT + ('запущен' if started else 'нет бинарника'))
+        sw_step('p_rpc', 'ok' if started else 'fail', ':%d, -t %s' % (PHONE_RPC_PORT, c['threads']) if started else 'нет бинарника')
     else:
-        phone_rpc(False)
+        phone_rpc(False); sw_step('p_rpc', 'skip', 'не нужен')
+    sw_step('pc_llm', 'run')
     try:
         st = pc_call('/api', timeout=10).get('roles') or {}
-        if not st.get('model'): log('на ПК нет модели llm-dl\\qwen7b.gguf'); return 1
+        if not st.get('model'): log('на ПК нет модели llm-dl\\qwen7b.gguf'); sw_step('pc_llm', 'fail', 'нет модели на ПК'); return 1
         r = pc_call('/roles', {'rpc-cuda': False, 'rpc-cpu': False, 'llm': True,
                                'llm_args': pc_args(c, st['model']), 'restart': True})
-        if not r.get('ok'): log('ПК: ' + r.get('error', '?')); return 1
-        log('ПК: ' + ', '.join(r.get('log') or []))
+        if not r.get('ok'): log('ПК: ' + r.get('error', '?')); sw_step('pc_llm', 'fail', r.get('error', '?')); return 1
+        log('ПК: ' + ', '.join(r.get('log') or [])); sw_step('pc_llm', 'ok', ', '.join(r.get('log') or []))
     except Exception as e:
-        log('ПК недоступен: ' + str(e)); return 1
-    try: relay(True); log('чат :8080 на телефоне → llama-server на ПК')
-    except Exception as e: log('relay: ' + str(e)); return 1
-    return 0
+        log('ПК недоступен: ' + str(e)); sw_step('pc_llm', 'fail', 'ПК недоступен'); return 1
+    sw_step('relay', 'run')
+    try: relay(True); log('чат :8080 на телефоне → llama-server на ПК'); sw_step('relay', 'ok')
+    except Exception as e: log('relay: ' + str(e)); sw_step('relay', 'fail', str(e)); return 1
+    ok = wait_ready(False)
+    log('модель ' + ('загружена и отвечает' if ok else 'не готова'))
+    return 0 if ok else 1
 
 def cluster_boot():
     """Monitor start: restore relay / phone rpc for a saved PC-head config."""
@@ -1218,6 +1329,16 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
 .fields input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:6px 8px;font:inherit;font-size:13px}
 .presets{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
 .sub{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
+#swbox{margin-bottom:14px;border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+#swbox.ok{border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}#swbox.bad{border-color:color-mix(in srgb,var(--bad) 55%,var(--line))}
+.swsteps{display:grid;gap:6px;margin-top:8px}
+.swstep{display:grid;grid-template-columns:22px 1fr auto;gap:8px;align-items:start;font-size:13px}
+.swstep .ic{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-size:11px;font-weight:700;background:var(--panel2);border:1px solid var(--line);color:var(--dim)}
+.swstep.ok .ic{background:var(--ok);border-color:var(--ok);color:#fff}.swstep.fail .ic{background:var(--bad);border-color:var(--bad);color:#fff}
+.swstep.run .ic{border:2px solid var(--accent);border-top-color:transparent;animation:spin .9s linear infinite}
+.swstep.pending,.swstep.skip{color:var(--muted)}.swstep .d{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.swbar{height:4px;border-radius:2px;background:var(--panel2);overflow:hidden;margin-top:10px}.swbar i{display:block;height:100%;background:var(--accent);transition:width .4s}
+@keyframes spin{to{transform:rotate(360deg)}}
 #rlog{font:11px/1.5 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;margin-top:8px;max-height:120px;overflow:auto}
 @media (max-width:900px){.rgrid{grid-template-columns:1fr}}
 @media (max-width:560px){.wrap{padding:12px}.kpis{grid-template-columns:repeat(2,1fr)}.kpis .card:last-child{grid-column:1/-1}.kpi .v{font-size:22px}.metrics{grid-template-columns:repeat(2,1fr)}.nodes,.charts,.details{grid-template-columns:1fr}.kpi .v{font-size:24px}.gpu .row{grid-template-columns:repeat(2,1fr)}}
@@ -1235,6 +1356,7 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
   <button class="btn" onclick="toggleTheme()" title="Светлая / тёмная тема">🌓</button>
 </header>
 
+<section class="card" id="swbox" style="display:none"></section>
 <section class="grid kpis" id="kpis"></section>
 <section class="grid nodes" id="nodes"></section>
 
@@ -1349,7 +1471,7 @@ if(s.state!=='running'){clearInterval(pollTimer);$('i_btn').disabled=false;$('in
 let actTimer=null;
 async function post(url,body){return (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
 async function runAct(url,body,label){const r=await post(url,body);if(!r.ok){toast('❌ '+esc(r.error||'ошибка'));return;}
-toast('⏳ '+esc(label)+'…',60000);clearInterval(actTimer);actTimer=setInterval(async()=>{try{const s=await (await fetch('/node-action-status')).json();
+toast('⏳ '+esc(label)+'…',4000);tick();clearInterval(actTimer);actTimer=setInterval(async()=>{try{const s=await (await fetch('/node-action-status')).json();
 if(s.state!=='running'){clearInterval(actTimer);toast((s.state==='done'?'✅ ':'❌ ')+esc(label)+'<div class="muted small">'+esc(s.log.slice(-2).join(' · '))+'</div>',8000);}}catch(e){}},2000);}
 function nodeAct(h,a,name){const L={stop:'остановить RPC на ',start:'запустить RPC на ',promote:'сделать головой '};
 if(a==='promote'&&!confirm('Сделать '+name+' головой кластера? Модель будет скопирована, текущая голова станет воркером.'))return;
@@ -1425,6 +1547,7 @@ $('rdirty').textContent=RDIRTY?'есть несохранённые измене
 async function applyRoles(){rolesRead();if(!confirm('Применить роли? llama-server перезапустится, модель загрузится заново (1–3 мин).'))return;
 $('rapply').disabled=true;$('rlog').textContent='…';
 const r=await post('/cluster-config',RC);if(!r.ok){$('rlog').textContent='❌ '+(r.error||'ошибка');$('rapply').disabled=false;return;}
+tick();scrollTo({top:0,behavior:'smooth'});
 clearInterval(actTimer);actTimer=setInterval(async()=>{try{const s=await (await fetch('/node-action-status')).json();$('rlog').textContent=s.log.join('\n');
 if(s.state!=='running'){clearInterval(actTimer);$('rapply').disabled=false;RDIRTY=false;$('rlog').textContent+='\n'+(s.state==='done'?'✅ готово':'❌ ошибка');rolesView();}}catch(e){}},1500);}
 document.addEventListener('input',e=>{if(e.target.closest&&e.target.closest('#roles')){RDIRTY=true;rolesView();}});
@@ -1478,11 +1601,24 @@ if(L.event)h+=`<div class="small" style="margin-top:6px;color:var(--warn)">${esc
 h+=`<div class="chart" id="linkch" style="margin-top:10px"></div><div class="dim small legend"><span><i style="background:${css('--ok')}"></i>USB</span><span><i style="background:${css('--accent')}"></i>Wi-Fi</span> пинг агента ПК, последние 10 мин</div>`;
 $('links').innerHTML=h;const n=Math.max((L.usb.hist||[]).length,(L.wifi.hist||[]).length);
 chart($('linkch'),{series:[{data:L.usb.hist||[],color:css('--ok'),name:'USB'},{data:L.wifi.hist||[],color:css('--accent'),name:'Wi-Fi'}],labels:Array.from({length:n},(_,i)=>'−'+((n-1-i)*5)+' с'),minMax:20,unit:'мс'});}
-function render2(d){
+const SWIC={ok:'✓',fail:'✕',skip:'–',pending:'',run:''};let SWHIDE=null;
+function mmss(s){return s==null?'':Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+function swRender(d){const w=d.switch||{},box=$('swbox');
+const show=w.state==='running'||((w.state==='done'||w.state==='failed')&&w.ended&&SWHIDE!==w.started&&Date.now()/1000-w.ended<120);
+box.style.display=show?'':'none';if(!show)return;
+const st=w.steps||[],done=st.filter(x=>x.state==='ok'||x.state==='skip').length,run=w.state==='running';
+box.className='card '+(run?'':w.state==='done'?'ok':'bad');
+const head=run?'⏳ '+esc(w.title)+' — идёт':w.state==='done'?'✅ '+esc(w.title)+' — готово':'❌ '+esc(w.title)+' — не удалось';
+let h=`<h3 style="text-transform:none;letter-spacing:0;font-size:14px">${head}<span class="spacer"></span><span class="num muted">${mmss(w.sec)}</span>${run?'':`<button class="btn sm" style="margin-left:8px" onclick="SWHIDE=${w.started};$('swbox').style.display='none'">✕</button>`}</h3>`;
+h+='<div class="swsteps">'+st.map(x=>`<div class="swstep ${x.state}"><span class="ic">${SWIC[x.state]||''}</span><div>${esc(x.label)}${x.detail?`<div class="d">${esc(x.detail)}</div>`:''}</div><span class="num muted small">${x.sec!=null&&x.state!=='skip'?mmss(x.sec):''}</span></div>`).join('')+'</div>';
+if(run)h+=`<div class="swbar"><i style="width:${Math.round(100*(done+0.5)/Math.max(st.length,1))}%"></i></div><div class="dim small" style="margin-top:6px">Чат вернётся, когда модель загрузится и ответит на проверочный запрос. Страницу можно закрыть — процесс идёт на телефоне.</div>`;
+box.innerHTML=h;if(run!==window._swRun){window._swRun=run;clearInterval(window._swT);if(run)window._swT=setInterval(tick,1500);}
+$('rapply').disabled=run;}
+function render2(d){swRender(d);
 const nodes=allNodes(d),me=nodes[0],isHead=me.role==='head',ll=d.llama||{},mm=ll.m||{},h=d.hist||{},srv=d.server||{};
 $('ts').textContent='обновлено '+d.ts;
 document.title=(ll.state==='up'?'● ':'○ ')+'Redmi Cluster';
-const lp=$('llmpill');lp.className='pill '+(ll.state==='up'?'ok':'bad');lp.querySelector('span').textContent=ll.state==='up'?(ll.slots_busy?'LLM генерирует':'LLM готов'):'LLM не работает';
+const lp=$('llmpill');lp.className='pill '+(ll.state==='up'?'ok':ll.state==='loading'?'warn':'bad');lp.querySelector('span').textContent=ll.state==='up'?(ll.slots_busy?'LLM генерирует':'LLM готов'):ll.state==='loading'?'LLM загружается…':'LLM не работает';
 const model=ll.model||srv.model;if(model){$('modelpill').style.display='';$('modelpill').textContent=model.replace(/\.gguf$/,'');}
 if(!isHead){$('addbtn').style.display='none';let url=d.head_url;if(url){$('backlink').style.display='';$('backlink').href=url.replace(/\/$/,'')+'/';}if(ll.state!=='up')$('chatlink').style.display='none';}
 /* KPIs */
@@ -1520,7 +1656,7 @@ C.forEach((c,i)=>chart($('ch'+i),{series:c.s,labels:lbl,max:c.max,minMax:c.minMa
 let l='';
 if(ll.state==='up'){l+=`<div class="kv">`+[['Модель',esc(model||'—')],['Контекст',(srv.ctx?(+srv.ctx).toLocaleString('ru')+' всего · ':'')+(ll.n_ctx!=null?(+ll.n_ctx).toLocaleString('ru')+' на слот':'—')],['KV-кэш / flash attn',(srv.kv||'f16')+' / '+(srv.fa||'auto')],['Слоты',(ll.slots_busy||0)+' / '+(ll.slots_total??'?')],
 ['Средняя генерация',avg?fmt(avg,2)+' т/с':'—'],['Обработка промпта',pp?fmt(pp,1)+' т/с':'—'],['Запросов в работе',mm.requests_processing??'—'],['Сборка',esc(ll.build||'—')]].map(r=>`<span>${r[0]}</span><span>${r[1]}</span>`).join('')+'</div>';}
-else l+='<div class="empty">llama-server не отвечает на :8080</div>';
+else l+=ll.state==='loading'?'<div class="empty">⏳ модель загружается…</div>':'<div class="empty">llama-server не отвечает на :8080</div>';
 if(d.server){l+=`<div style="margin-top:12px" class="kv">`+[['Запуск',srv.mode==='termux'?'Termux (start-head.sh)':'systemd'],['-ngl / -ts',(srv.ngl??'—')+' / '+(srv.ts??'—')],['Потоки / ctx',(srv.threads??'—')+' / '+(srv.ctx??'—')]].map(r=>`<span>${r[0]}</span><span>${esc(r[1])}</span>`).join('')+'</div>';
 const act=(d.links||{}).active;const reps=act&&act.eps&&act.eps.length&&srv.mode!=='pc'?srv.rpc.map(e=>{const p=+e.split(':')[1];const a=act.eps.find(x=>LINKOF(+x.split(':')[1])&&PAIR(+x.split(':')[1])===PAIR(p));return a||e;}):(srv.rpc||[]);
 l+=`<table style="margin-top:10px"><tr><th>RPC-устройство</th><th class="r">статус</th></tr>`+(reps.length?reps.map(e=>{const lk=LINKOF(+e.split(':')[1]);const nn=(d.nodes||[]).find(n=>e.startsWith(n.host+':')||(n.kind==='pc'&&e.startsWith('127.0.0.1')));
@@ -1561,8 +1697,9 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path.split('?')[0]
         if p == '/api':
+            sw = sw_view()                      # takes _lock itself
             with _lock:
-                body = json.dumps({**LAST, 'hist': HIST, 'nodes': NODES}).encode()
+                body = json.dumps({**LAST, 'hist': HIST, 'nodes': NODES, 'switch': sw}).encode()
             self._send(body, 'application/json')
         elif p == '/monitor.py':
             self._send(read(os.path.abspath(__file__)) or '', 'text/plain; charset=utf-8')
@@ -1660,6 +1797,7 @@ class H(BaseHTTPRequestHandler):
                     with _lock: NODE_ACTION['log'].append(x)
                 try: rc = apply_config(c, log)
                 except Exception as e: log('ошибка: ' + str(e)); rc = 1
+                sw_end(rc == 0)
                 with _lock: NODE_ACTION.update(state='done' if rc == 0 else 'failed', rc=rc)
             threading.Thread(target=work, daemon=True).start()
             self._send(json.dumps({'ok': True}), 'application/json')
@@ -1675,6 +1813,9 @@ class H(BaseHTTPRequestHandler):
                 NODE_ACTION.update(state='running', log=[], action='llama-' + action, host='head', rc=None)
             def work():
                 c = safe(cfg_load, {}) or {}
+                sw_begin('Перезапуск llama-server' if action == 'restart' else 'Остановка llama-server',
+                         ['start', 'load', 'check'] if action == 'restart' else ['stop'])
+                k = 'start' if action == 'restart' else 'stop'; sw_step(k, 'run'); t0 = time.time()
                 if c.get('llm_host') == 'pc':          # llama-server lives on the PC
                     try:
                         st = (pc_call('/api', timeout=10).get('roles') or {})
@@ -1683,6 +1824,9 @@ class H(BaseHTTPRequestHandler):
                     except Exception as e: ok, err = False, str(e)
                 else:
                     ok, err = head_server(action)
+                sw_step(k, 'ok' if ok else 'fail', (link_detail(t0) if ok and action == 'restart' and c.get('llm_host') != 'pc' else err))
+                if ok and action == 'restart': ok = wait_ready(c.get('llm_host') != 'pc'); err = 'модель не готова'
+                sw_end(ok)
                 with _lock:
                     NODE_ACTION['log'].append(f'llama-server {action}: ' + ('ok' if ok else err))
                     NODE_ACTION.update(state='done' if ok else 'failed', rc=0 if ok else 1)
