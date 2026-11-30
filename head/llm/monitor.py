@@ -292,10 +292,15 @@ def poll_node(n):
                 'llama': ll.get('state', '?'), 'rpc': d.get('rpc', '?'),
                 'enabled': d.get('enabled', True), 'ssh_port': n.get('ssh_port', 22),
                 'tg': (d.get('hist', {}).get('tg') or [0])[-1],
-                'uptime_h': d.get('uptime_h'),
-                'url': f"http://{n['host']}:{n.get('port', 9090)}/"}
+                'uptime_h': d.get('uptime_h'), 'gpu': d.get('gpu'),
+                'url': node_url(n)}
     except Exception:
-        return {**n, 'online': False, 'url': f"http://{n['host']}:{n.get('port', 9090)}/"}
+        return {**n, 'online': False, 'url': node_url(n)}
+
+def node_url(n):
+    # PC behind an ssh reverse tunnel (127.0.0.1 on the head) has no page a browser can open
+    if n.get('kind') == 'pc' or n.get('host') in ('127.0.0.1', 'localhost'): return '#'
+    return f"http://{n['host']}:{n.get('port', 9090)}/"
 
 def nodes_loop():
     global NODES
@@ -376,10 +381,37 @@ def core_freq_pct():
     return out
 
 # ---------- cpu ----------
+def cpuidle_times():
+    """Android 10+: /proc/stat closed, but per-core cpuidle residency (µs) in sysfs is readable.
+    Returns [(total, idle)] like cpu_times(): [aggregate, core0, core1, ...]; [] if unavailable."""
+    wall = time.monotonic() * 1e6
+    cores = []
+    for c in range(16):
+        base = f'/sys/devices/system/cpu/cpu{c}'
+        if not os.path.exists(base): break
+        idle = 0; ok = False
+        for st in range(10):
+            v = read(f'{base}/cpuidle/state{st}/time')
+            if v is None: break
+            try: idle += int(v); ok = True
+            except ValueError: pass
+        if not ok:
+            if c == 0: return []
+            continue
+        if read(f'{base}/online') == '0':
+            idle = None                     # offline core: count as fully idle
+        cores.append([wall, idle])
+    if not cores: return []
+    # offline cores: keep idle advancing with wall so they read 0 % busy
+    for x in cores:
+        if x[1] is None: x[1] = wall - 1
+    agg = (sum(x[0] for x in cores), sum(x[1] for x in cores))
+    return [agg] + [tuple(x) for x in cores]
+
 def cpu_times():
     out = []
     txt = read('/proc/stat')
-    if not txt: return out          # Android SELinux blocks /proc/stat
+    if not txt: return cpuidle_times()   # Android SELinux blocks /proc/stat
     for line in txt.split('\n'):
         if not line.startswith('cpu'): break
         p = [int(x) for x in line.split()[1:]]
@@ -410,7 +442,7 @@ def cpu_pct(prev, cur):
     res = []
     for (t0, i0), (t1, i1) in zip(prev, cur):
         dt = t1 - t0
-        res.append(round(100 * (1 - (i1 - i0) / dt), 1) if dt > 0 else 0.0)
+        res.append(round(min(100.0, max(0.0, 100 * (1 - (i1 - i0) / dt))), 1) if dt > 0 else 0.0)
     return res
 
 def freqs():
@@ -795,12 +827,12 @@ const nodes=isHead?[self,...(d.nodes||[])]:[self];
 $('chips').innerHTML=nodes.map(n=>`<a class="chip" href="${n.url}"><span class="dot ${n.online?'on':''}"></span><b>${n.name}</b><span class="role">${n.role||'worker'}</span>${n.online?`<span class="stat">${n.tmax??'?'}° · ${n.mem_pct??'?'}% · 🔋${n.bat??'?'}</span>`:'<span class="stat bad">offline</span>'}</a>`).join('');
 const on=nodes.filter(n=>n.online).length;
 $('clinfo').textContent=isHead?`нод: ${nodes.length} · онлайн: ${on}`+(nodes.length===1?' · добавь ноды в ~/llm/nodes.json на головной ноде':''):'это воркер · полная таблица кластера — на головной ноде (⬅ Кластер)';
-const acts=n=>{if(n.role==='head'||!isHead)return '';
+const acts=n=>{if(n.role==='head'||!isHead||n.kind==='pc')return '';
 const h=n.host;
 return `<button class="nact" onclick="nodeAct('${h}','${n.rpc==='up'?'stop':'start'}')" title="${n.rpc==='up'?'остановить RPC':'запустить RPC'}">${n.rpc==='up'?'⏸':'▶'}</button>`+
 `<button class="nact" onclick="promote('${h}','${n.name}')" title="сделать головой">👑</button>`+
 `<button class="nact danger" onclick="removeNode('${h}','${n.name}')" title="убрать из кластера">🗑</button>`;};
-$('cluster').innerHTML='<table class="nodetable"><tr><th>нода</th><th>роль</th><th>🌡</th><th>CPU</th><th>RAM</th><th>🔋</th><th>LLM</th><th>RPC</th><th>т/с</th><th></th></tr>'+nodes.map(n=>`<tr class="${n.enabled===false?'off':''}"><td><a href="${n.url}">${n.name}</a></td><td>${n.role||'worker'}</td><td>${n.online?(n.tmax??'?')+'°':'—'}</td><td>${n.online?(n.cpu??'?')+'%':'—'}</td><td>${n.online?(n.mem_pct??'?')+'%':'—'}</td><td>${n.online?(n.bat??'?'):'—'}</td><td class="${n.llama==='up'?'ok':'bad'}">${n.online?(n.llama==='up'?'✓':'✗'):'offline'}</td><td class="${n.rpc==='up'?'ok':'muted'}">${n.online?(n.rpc==='up'?'✓':'—'):'—'}</td><td>${n.online?(n.tg??0):'—'}</td><td>${acts(n)}</td></tr>`).join('')+'</table>';}
+$('cluster').innerHTML='<table class="nodetable"><tr><th>нода</th><th>роль</th><th>🌡</th><th>CPU</th><th>RAM</th><th>🔋</th><th>GPU</th><th>LLM</th><th>RPC</th><th>т/с</th><th></th></tr>'+nodes.map(n=>`<tr class="${n.enabled===false?'off':''}"><td><a href="${n.url}">${n.name}</a></td><td>${n.role||'worker'}</td><td>${n.online?(n.tmax??'?')+'°':'—'}</td><td>${n.online?(n.cpu??'?')+'%':'—'}</td><td>${n.online?(n.mem_pct??'?')+'%':'—'}</td><td>${n.online?(n.bat??'?'):'—'}</td><td>${n.online&&n.gpu?(n.gpu.temp??'?')+'° '+(n.gpu.util??'?')+'% '+((n.gpu.mem_used??0)/1024).toFixed(1)+'/'+((n.gpu.mem_total??0)/1024).toFixed(1)+' ГБ':'—'}</td><td class="${n.llama==='up'?'ok':'bad'}">${n.online?(n.llama==='up'?'✓':'✗'):'offline'}</td><td class="${n.rpc==='up'?'ok':'muted'}">${n.online?(n.rpc==='up'?'✓':'—'):'—'}</td><td>${n.online?(n.tg??0):'—'}</td><td>${acts(n)}</td></tr>`).join('')+'</table>';}
 let actTimer=null;
 async function nodeAct(host,action){
 const r=await (await fetch('/node-action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host,action})})).json();

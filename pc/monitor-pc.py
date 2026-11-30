@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Redmi Cluster — Windows PC monitor agent (stdlib only, no admin).
+
+Serves http://127.0.0.1:9090/api in the same JSON shape as head/llm/monitor.py so the head's
+cluster table shows the PC. The PC is not reachable from the LAN (Public profile, no firewall
+rule), so the head reads it through one more ssh reverse tunnel, e.g. in cluster-pc-loop.cmd:
+    ssh ... -p 8022 -R 127.0.0.1:9091:127.0.0.1:9090 u@<head-ip>
+and an entry in the head's ~/llm/nodes.json:
+    {"name": "PC", "host": "127.0.0.1", "port": 9091, "role": "worker", "kind": "pc", "rpc_port": 50110}
+Run: pythonw monitor-pc.py   (or python, to see errors)
+"""
+import ctypes, ctypes.wintypes as wt, json, os, re, shutil, subprocess, threading, time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+PORT = 9090
+SAMPLE_S = 3
+HIST_MAX = 1200
+NOWIN = 0x08000000          # CREATE_NO_WINDOW: no console flashes from pythonw
+_lock = threading.Lock()
+LAST = {}
+HIST = {'t': [], 'cpu': [], 'tmax': [], 'mem': [], 'rx': [], 'tx': [], 'tg': []}
+k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+def run(cmd, timeout=8):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              creationflags=NOWIN, errors='replace').stdout
+    except Exception:
+        return ''
+
+# ---------- cpu: GetSystemTimes (idle/kernel/user, kernel includes idle) ----------
+def sys_times():
+    i, k, u = wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+    if not k32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)): return None
+    f = lambda t: (t.dwHighDateTime << 32) | t.dwLowDateTime
+    return f(i), f(k) + f(u)
+
+# ---------- memory ----------
+class MEMSTAT(ctypes.Structure):
+    _fields_ = [('dwLength', wt.DWORD), ('dwMemoryLoad', wt.DWORD),
+                ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong),
+                ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong),
+                ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+def mem():
+    m = MEMSTAT(); m.dwLength = ctypes.sizeof(m)
+    if not k32.GlobalMemoryStatusEx(ctypes.byref(m)): return {}
+    mb = lambda x: x // 2**20
+    tot, av = mb(m.ullTotalPhys), mb(m.ullAvailPhys)
+    st = max(0, mb(m.ullTotalPageFile) - tot); sa = max(0, mb(m.ullAvailPageFile) - av)
+    return {'total': tot, 'used': tot - av, 'avail': av, 'swap_total': st, 'swap_used': max(0, st - sa)}
+
+# ---------- battery ----------
+class PWR(ctypes.Structure):
+    _fields_ = [('ACLineStatus', ctypes.c_ubyte), ('BatteryFlag', ctypes.c_ubyte),
+                ('BatteryLifePercent', ctypes.c_ubyte), ('SystemStatusFlag', ctypes.c_ubyte),
+                ('BatteryLifeTime', wt.DWORD), ('BatteryFullLifeTime', wt.DWORD)]
+def battery():
+    p = PWR()
+    if not k32.GetSystemPowerStatus(ctypes.byref(p)): return {}
+    pct = None if p.BatteryLifePercent == 255 or p.BatteryFlag & 128 else p.BatteryLifePercent
+    st = 'Charging' if p.BatteryFlag & 8 else ('AC' if p.ACLineStatus == 1 else 'Discharging')
+    return {'pct': pct, 'status': st}
+
+# ---------- gpu (nvidia-smi ships with the driver) ----------
+def gpu():
+    smi = shutil.which('nvidia-smi') or r'C:\Windows\System32\nvidia-smi.exe'
+    if not os.path.exists(smi): return None
+    o = run([smi, '--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw',
+             '--format=csv,noheader,nounits'])
+    f = [x.strip() for x in (o.splitlines() or [''])[0].split(',')]
+    if len(f) < 6: return None
+    num = lambda x: float(x) if re.fullmatch(r'[\d.]+', x) else None
+    return {'name': f[0], 'temp': num(f[1]), 'util': num(f[2]), 'mem_used': num(f[3]),
+            'mem_total': num(f[4]), 'w': num(f[5])}
+
+# ---------- processes ----------
+def procs():
+    out = []
+    for line in run(['tasklist', '/fo', 'csv', '/nh']).splitlines():
+        f = [x.strip('"') for x in line.split('","')]
+        if len(f) >= 5:
+            kb = int(re.sub(r'\D', '', f[4]) or 0)
+            out.append({'name': f[0].removesuffix('.exe'), 'mb': kb // 1024})
+    out.sort(key=lambda x: -x['mb'])
+    return out
+
+# ---------- network: netstat -e totals (all adapters), Wi-Fi signal from netsh ----------
+def net_bytes():
+    for line in run(['netstat', '-e']).splitlines():
+        nums = re.findall(r'\d+', line)
+        if len(nums) == 2 and int(nums[0]) > 1000:     # first row with two big counters = bytes
+            return int(nums[0]), int(nums[1])
+    return None
+
+def wifi_link():
+    for line in run(['netsh', 'wlan', 'show', 'interfaces']).splitlines():
+        m = re.match(r'\s*\S[^:]*:\s*(\d+)\s*%\s*$', line)   # "Signal : 87%" in any UI language
+        if m: return round(int(m.group(1)) * 0.7)          # % -> 0..70 like /proc/net/wireless
+    return None
+
+def disk():
+    try:
+        u = shutil.disk_usage('C:\\')
+        return {'root': {'free_mb': u.free // 2**20, 'total_mb': u.total // 2**20}}
+    except Exception:
+        return {}
+
+def sample_loop():
+    global LAST
+    prev_cpu = sys_times(); prev_net = net_bytes(); prev_t = time.time()
+    slow = {'ts': 0}
+    while True:
+        time.sleep(SAMPLE_S)
+        try:
+            now = time.time(); dt = now - prev_t
+            cur = sys_times(); cpu = None
+            if cur and prev_cpu and cur[1] > prev_cpu[1]:
+                cpu = round(100 * (1 - (cur[0] - prev_cpu[0]) / (cur[1] - prev_cpu[1])), 1)
+            nb = net_bytes(); net = {}
+            if nb:
+                p = prev_net or nb
+                net['wlan0'] = {'rx_kbs': round((nb[0] - p[0]) / 1024 / dt, 1),
+                                'tx_kbs': round((nb[1] - p[1]) / 1024 / dt, 1),
+                                'rx_mb': nb[0] // 2**20, 'tx_mb': nb[1] // 2**20}
+            if now - slow['ts'] > 10:      # slower probes every ~10 s
+                pl = procs()
+                slow.update(ts=now, procs=pl[:6], wifi=wifi_link(), disk=disk(),
+                            rpc=sum(1 for x in pl if x['name'].lower() in ('ggml-rpc-server', 'rpc-server')))
+            g = gpu()
+            temps = [{'zone': 'GPU', 'c': g['temp']}] if g and g.get('temp') is not None else []
+            m = mem()
+            d = {'ts': time.strftime('%H:%M:%S'), 'cpu': cpu, 'cores': [], 'cores_kind': 'load',
+                 'freq': [None, None], 'load': [], 'uptime_h': round(k32.GetTickCount64() / 3.6e6, 1),
+                 'temps': temps, 'mem': m, 'bat': battery(), 'procs': slow['procs'],
+                 'llama': {'state': 'down'}, 'rpc': 'up' if slow['rpc'] else 'down', 'rpc_count': slow['rpc'],
+                 'net': net, 'wifi_link': slow['wifi'], 'disk': slow['disk'], 'gpu': g, 'enabled': True,
+                 'self': {'name': os.environ.get('COMPUTERNAME', 'PC'), 'role': 'worker',
+                          'host': '127.0.0.1', 'mode': 'windows'}}
+            with _lock:
+                LAST = d
+                w = net.get('wlan0', {})
+                for k, v in (('t', d['ts']), ('cpu', cpu or 0), ('tmax', temps[0]['c'] if temps else 0),
+                             ('mem', round(100 * m.get('used', 0) / max(m.get('total', 1), 1), 1)),
+                             ('rx', w.get('rx_kbs', 0)), ('tx', w.get('tx_kbs', 0)), ('tg', 0)):
+                    HIST[k].append(v); del HIST[k][:-HIST_MAX]
+            prev_cpu, prev_net, prev_t = cur, nb, now
+        except Exception as e:
+            with _lock: LAST = {**LAST, 'error': str(e)}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with _lock:
+            body = json.dumps({**LAST, 'hist': HIST}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+if __name__ == '__main__':
+    threading.Thread(target=sample_loop, daemon=True).start()
+    ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()
