@@ -562,7 +562,8 @@ def procs():
 
 def disk():
     out = {}
-    for name, path in (('root', '/'), ('home', os.path.expanduser('~'))):
+    android = os.path.isdir('/data/data/com.termux')   # '/' is the read-only system image there, always full
+    for name, path in ((('home', os.path.expanduser('~')),) if android else (('root', '/'), ('home', os.path.expanduser('~')))):
         try:
             st = os.statvfs(path)
             out[name] = {'free_mb': st.f_bavail * st.f_frsize // 2**20,
