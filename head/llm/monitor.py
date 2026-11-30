@@ -829,7 +829,7 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16p
 .seg button{background:none;border:0;color:var(--muted);font:inherit;font-size:12px;font-weight:600;padding:4px 10px;border-radius:6px;cursor:pointer}
 .seg button.on{background:var(--panel2);color:var(--text);box-shadow:0 0 0 1px var(--line)}
 .charts{grid-template-columns:repeat(auto-fill,minmax(340px,1fr));margin-bottom:12px}
-.chart{position:relative}
+.chart{position:relative;height:150px}
 .chart svg{display:block;width:100%;height:150px;overflow:visible}
 .chart .cur{font-size:20px;font-weight:700;margin:-4px 0 6px}
 .chart .cur small{font-size:12px;color:var(--muted);font-weight:500}
@@ -1010,6 +1010,9 @@ h+=`<div class="actions"><button class="btn sm" onclick="nodeAct('${esc(n.host)}
 return h+'</div>';}
 
 function render(){const d=D;if(!d)return;
+const wrap=document.querySelector('.wrap');wrap.style.minHeight=wrap.offsetHeight+'px';   /* no height dip -> no scroll jump */
+try{render2(d);}finally{requestAnimationFrame(()=>{wrap.style.minHeight='';});}}
+function render2(d){
 const nodes=allNodes(d),me=nodes[0],isHead=me.role==='head',ll=d.llama||{},mm=ll.m||{},h=d.hist||{},srv=d.server||{};
 $('ts').textContent='обновлено '+d.ts;
 document.title=(ll.state==='up'?'● ':'○ ')+'Redmi Cluster';
@@ -1053,7 +1056,7 @@ else l+='<div class="empty">llama-server не отвечает на :8080</div>'
 if(d.server){l+=`<div style="margin-top:12px" class="kv">`+[['Запуск',srv.mode==='termux'?'Termux (start-head.sh)':'systemd'],['-ngl / -ts',(srv.ngl??'—')+' / '+(srv.ts??'—')],['Потоки / ctx',(srv.threads??'—')+' / '+(srv.ctx??'—')]].map(r=>`<span>${r[0]}</span><span>${esc(r[1])}</span>`).join('')+'</div>';
 l+=`<table style="margin-top:10px"><tr><th>RPC-устройство</th><th class="r">статус</th></tr>`+((srv.rpc||[]).length?srv.rpc.map(e=>{const nn=(d.nodes||[]).find(n=>e.startsWith(n.host+':')||(n.kind==='pc'&&e.startsWith('127.0.0.1')));
 return `<tr><td class="num">${esc(e)}${nn?' <span class="dim">· '+esc(nn.name)+'</span>':''}</td><td class="r" style="color:var(${nn?(nn.online&&nn.rpc==='up'?'--ok':'--bad'):'--muted'})">${nn?(nn.online&&nn.rpc==='up'?'✓':'✗'):'?'}</td></tr>`;}).join(''):'<tr><td colspan="2" class="dim">только голова (без --rpc)</td></tr>')+'</table>';
-l+=`<details style="margin-top:10px"><summary class="muted small" style="cursor:pointer">аргументы llama-server</summary><code style="margin-top:6px">${esc(srv.args||'')}</code></details>`;
+l+=`<details id="argsbox" ${window._argsOpen?'open':''} ontoggle="window._argsOpen=this.open" style="margin-top:10px"><summary class="muted small" style="cursor:pointer">аргументы llama-server</summary><code style="margin-top:6px">${esc(srv.args||'')}</code></details>`;
 $('llmacts').innerHTML=`<button class="btn sm" onclick="headAct('restart')">↻ Перезапуск</button>`;}
 $('llm').innerHTML=l;
 /* procs + system of selected node */
