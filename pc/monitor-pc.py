@@ -51,7 +51,8 @@ def roles_state():
 # llama-server flags the head may send, each with the shape of its value (no --log-file etc.)
 ALLOWED = {'-m': r'[A-Za-z]:\\[\w\\.-]+\.gguf', '--host': r'127\.0\.0\.1', '--port': r'8080',
            '-c': r'\d{3,6}', '-ngl': r'\d{1,3}', '-ts': r'[\d.]+(,[\d.]+){0,7}', '-t': r'\d{1,2}',
-           '--rpc': r'(\d{1,3}\.){3}\d{1,3}:\d{2,5}(,(\d{1,3}\.){3}\d{1,3}:\d{2,5}){0,7}', '--metrics': None}
+           '--rpc': r'(\d{1,3}\.){3}\d{1,3}:\d{2,5}(,(\d{1,3}\.){3}\d{1,3}:\d{2,5}){0,7}', '--metrics': None,
+           '-fa': r'on|off|auto', '-ctk': r'f16|q8_0|q4_0', '-ctv': r'f16|q8_0|q4_0', '-np': r'\d{1,2}'}
 
 def check_args(args):
     t = args.split()
