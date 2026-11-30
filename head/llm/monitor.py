@@ -850,15 +850,57 @@ def relay(on):
             threading.Thread(target=pipe, args=(u, c), daemon=True).start()
     threading.Thread(target=accept, daemon=True).start()
 
+# ---------- model shape from the GGUF header: for the memory-fit estimate in the roles panel ----------
+_gguf = {}
+def gguf_info(path):
+    """Layers / KV heads / sizes of a GGUF model (header only, cached by path+mtime). None if unreadable."""
+    import struct
+    path = os.path.expandvars(os.path.expanduser(path or ''))
+    try: st = os.stat(path)
+    except OSError: return None
+    ck = (path, st.st_mtime)
+    if ck in _gguf: return _gguf[ck]
+    SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    FMT = {0: '<B', 1: '<b', 2: '<H', 3: '<h', 4: '<I', 5: '<i', 6: '<f', 7: '<?', 10: '<Q', 11: '<q', 12: '<d'}
+    kv = {}
+    try:
+        with open(path, 'rb') as f:
+            if f.read(4) != b'GGUF': return None
+            ver, = struct.unpack('<I', f.read(4)); _, n_kv = struct.unpack('<QQ', f.read(16))
+            rstr = lambda: f.read(struct.unpack('<Q', f.read(8))[0]).decode('utf-8', 'replace')
+            for _ in range(n_kv):
+                k = rstr(); t, = struct.unpack('<I', f.read(4))
+                if t == 8: v = rstr()
+                elif t == 9:
+                    et, n = struct.unpack('<IQ', f.read(12)); v = None
+                    if et == 8:
+                        for _ in range(n): f.seek(struct.unpack('<Q', f.read(8))[0], 1)
+                    else: f.seek(SZ[et] * n, 1)
+                else: v, = struct.unpack(FMT[t], f.read(SZ[t]))
+                if v is not None and (k.startswith('general.') or re.search(r'\.(block_count|embedding_length|attention\.(head_count|head_count_kv|key_length|value_length)|vocab_size|context_length)$', k)):
+                    kv[k] = v
+    except Exception:
+        return None
+    arch = kv.get('general.architecture', '')
+    g = lambda k, d=None: kv.get(f'{arch}.{k}', d)
+    n_layer, n_embd, n_head = g('block_count'), g('embedding_length'), g('attention.head_count')
+    if not (n_layer and n_embd and n_head): return None
+    n_kv = g('attention.head_count_kv', n_head); hd = n_embd // n_head
+    info = {'name': os.path.basename(path), 'mb': st.st_size // 2**20, 'arch': arch, 'n_layer': n_layer,
+            'kv_elems': n_kv * (g('attention.key_length', hd) + g('attention.value_length', hd)),  # per layer per token
+            'n_ctx_train': g('context_length')}
+    _gguf.clear(); _gguf[ck] = info
+    return info
+
 # ---------- role switch progress: every step of Apply / restart, until the model really answers ----------
-SWITCH = {'state': 'idle', 'title': None, 'steps': [], 'started': None, 'ended': None}
+SWITCH = {'state': 'idle', 'title': None, 'steps': [], 'started': None, 'ended': None, 'rollback': None}
 STEP_LABELS = {'pc': 'ПК: rpc-server', 'stop': 'Остановка старого llama-server', 'start': 'Запуск llama-server',
                'p_stop': 'Телефон: остановка llama-server', 'p_rpc': 'Телефон: rpc-server', 'pc_llm': 'ПК: запуск llama-server (CUDA)',
                'relay': 'Чат :8080 → ПК', 'load': 'Загрузка модели', 'check': 'Проверочный запрос'}
 
 def sw_begin(title, keys):
     with _lock:
-        SWITCH.update(state='running', title=title, started=time.time(), ended=None,
+        SWITCH.update(state='running', title=title, started=time.time(), ended=None, rollback=None,
                       steps=[{'key': k, 'label': STEP_LABELS[k], 'state': 'pending', 'detail': '', 't0': None, 't1': None} for k in keys])
 
 def sw_step(key, state=None, detail=None):
@@ -910,6 +952,7 @@ def server_log_hint():
 def wait_ready(local, timeout=420):
     """Poll :8080 until the model answers: /health 503 = loading, 200 = loaded; then 1 test token."""
     sw_step('load', 'run'); t0 = time.time(); seen_exit = (read(os.path.expanduser('~/llm/server.log')) or '').count('exited')
+    silent = None                                  # since when :8080 does not answer at all
     while time.time() - t0 < timeout:
         code = None
         try:
@@ -920,8 +963,14 @@ def wait_ready(local, timeout=420):
         if code == 200:
             sw_step('load', 'ok', f'{el} с'); break
         hint = server_log_hint() if local else ''
-        if local and (read(os.path.expanduser('~/llm/server.log')) or '').count('exited') > seen_exit:
-            hint = 'llama-server упал, цикл перезапускает его'
+        crashes = (read(os.path.expanduser('~/llm/server.log')) or '').count('exited') - seen_exit if local else 0
+        if crashes: hint = f'llama-server упал ×{crashes}, цикл перезапускает его'
+        silent = None if code else (silent or time.time())
+        why = ('llama-server падает при загрузке (×%d)' % crashes if crashes >= 2 else
+               'llama-server не отвечает уже 2 мин' if silent and time.time() - silent > 120 else None)
+        if why:                                    # typically out of memory: stop the loop so the phone is usable
+            if local: head_server('stop'); why += ' — скорее всего не хватает памяти; llama-server остановлен'
+            sw_step('load', 'fail', why); return False
         sw_step('load', None, (f'{el} с · ' if el else '') + ('загружается' if code == 503 else 'ждём llama-server') + (' · ' + hint if hint else ''))
         time.sleep(2)
     else:
@@ -936,6 +985,17 @@ def wait_ready(local, timeout=420):
     if ok: WATCH['tokens'] += 1                       # not chat activity (see links_cache)
     sw_step('check', 'ok' if ok else 'fail', f'{time.time() - t1:.1f} с' if ok else 'нет ответа')
     return ok
+
+CLUSTER_GOOD = os.path.expanduser('~/llm/cluster.good.json')   # last config that loaded and answered
+
+def cfg_save(path, c):
+    with open(path + '.tmp', 'w') as f: json.dump(c, f, indent=1)
+    os.replace(path + '.tmp', path)
+
+def cfg_desc(c):
+    if c.get('llm_host') == 'pc': w = '💻 голова' + (' + 📱 rpc' if c.get('phone_rpc') else '')
+    else: w = '📱 голова' + ''.join(x for k, x in (('pc_cuda', ' + 💻 GPU'), ('pc_cpu', ' + 💻 CPU')) if c.get(k))
+    return f"{w}, -c {c.get('ctx')}, KV {c.get('kv') or 'f16'}, -ngl {c.get('ngl')}" + (f", -ts {c['ts']}" if c.get('ts') else '')
 
 def apply_config(c, log):
     """Bring phone + PC to the roles in c. Returns 0 on success (model loaded and answering)."""
@@ -1197,6 +1257,7 @@ def sample_loop():
                  'server': safe(server_info, None),
                  'cluster': safe(cfg_load, None) if os.path.exists(os.path.expanduser('~/llm/HEAD')) else None,
                  'watchdog': dict(WATCH),
+                 'model_info': safe(lambda: gguf_info((cfg_load() or {}).get('model_phone')), None) if os.path.exists(os.path.expanduser('~/llm/HEAD')) else None,
                  'links': links_view() if os.path.exists(os.path.expanduser('~/llm/HEAD')) and pc_node() else None}
         except Exception as e:
             d = {'ts': time.strftime('%H:%M:%S'), 'error': str(e),
@@ -1339,6 +1400,10 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
 .swstep.pending,.swstep.skip{color:var(--muted)}.swstep .d{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .swbar{height:4px;border-radius:2px;background:var(--panel2);overflow:hidden;margin-top:10px}.swbar i{display:block;height:100%;background:var(--accent);transition:width .4s}
 @keyframes spin{to{transform:rotate(360deg)}}
+.mp{display:grid;grid-template-columns:minmax(90px,auto) 1fr auto;gap:4px 10px;align-items:center;font-size:12px;margin-top:10px}
+.mp .bar{margin:0}.mpw{margin-top:8px;padding:8px 10px;border-radius:8px;font-size:12px;background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
+.mpw.warn{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}
+.btn.nofit{border-color:color-mix(in srgb,var(--bad) 60%,var(--line))}
 #rlog{font:11px/1.5 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;margin-top:8px;max-height:120px;overflow:auto}
 @media (max-width:900px){.rgrid{grid-template-columns:1fr}}
 @media (max-width:560px){.wrap{padding:12px}.kpis{grid-template-columns:repeat(2,1fr)}.kpis .card:last-child{grid-column:1/-1}.kpi .v{font-size:22px}.metrics{grid-template-columns:repeat(2,1fr)}.nodes,.charts,.details{grid-template-columns:1fr}.kpi .v{font-size:24px}.gpu .row{grid-template-columns:repeat(2,1fr)}}
@@ -1395,6 +1460,7 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
     </div>
     <div><div class="sub">Будет запущено</div>
       <code id="rprev" style="white-space:pre-wrap"></code>
+      <div id="memplan"></div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px"><button class="btn primary" id="rapply" onclick="applyRoles()">Применить</button><span class="muted small" id="rdirty"></span></div>
       <div id="rlog"></div>
     </div>
@@ -1543,8 +1609,38 @@ pv+='\n💻 '+([RC.pc_cuda&&'rpc-cuda',RC.pc_cpu&&'rpc-cpu'].filter(Boolean).joi
 else{pv='💻 llama-server (CUDA) -c '+RC.ctx+' -ngl '+RC.ngl+kvTxt()+(RC.phone_rpc&&RC.ts?' -ts '+RC.ts:'')+(RC.phone_rpc?'\n   --rpc телефон:50100':'')+'\n📱 '+(RC.phone_rpc?'rpc-server :50100 -t '+RC.threads:'только монитор')+', чат :8080 → ПК';}
 $('rprev').textContent=pv;
 $('rhint').textContent=ph?'-ts делит слои между: '+[...(RC.pc_cuda?['ПК GPU']:[]),...(RC.pc_cpu?['ПК CPU']:[]),'телефон'].join(' : '):'-ts делит слои между: ПК GPU'+(RC.phone_rpc?' : телефон':'')+' · модель 4.7 ГБ, VRAM 4 ГБ — без телефона ставь -ngl ~20';
-$('rdirty').textContent=RDIRTY?'есть несохранённые изменения':'';}
-async function applyRoles(){rolesRead();if(!confirm('Применить роли? llama-server перезапустится, модель загрузится заново (1–3 мин).'))return;
+$('rdirty').textContent=RDIRTY?'есть несохранённые изменения':'';memRender();}
+/* memory fit: weights share + KV cache + buffers per device vs what it has. Rough (±10%), but it
+   catches configs that cannot load (7B on the phone alone hangs the phone). */
+const KVB={f16:2,q8_0:34/32,q4_0:18/32};
+function memPlan(c){const d=D||{},mi=d.model_info;if(!mi||!mi.n_layer)return null;
+const nodes=allNodes(d),me=nodes[0],pc=nodes.find(n=>n.kind==='pc')||{},g=pc.gpu||{};
+const n=mi.n_layer,ctx=+c.ctx||2048,kv=n*mi.kv_elems*ctx*(KVB[c.kv]||2)/2**20;
+const mb=c.llm_host==='pc'&&(pc.roles||{}).model_mb||mi.mb,lay=mb*0.86,emb=mb*0.07;
+const PH={name:'📱 телефон',budget:me.mem_total?me.mem_total-2200:null,buf:400},
+GPU={name:'💻 ПК GPU (VRAM)',budget:g.mem_total?g.mem_total-150:null,buf:450+Math.round(0.006*ctx)},  /* CUDA context + compute buffer, calibrated on 32k: ~3.85 GB real */
+PCR={name:'💻 ПК RAM',budget:pc.mem_total?Math.round(pc.mem_total*0.6):null,buf:300};
+const ngl=Math.min(+c.ngl||0,n)/n,ts=(c.ts||'').split(',').map(Number).filter(x=>x>=0&&!isNaN(x));
+const split=(devs,off)=>{let w=devs.map((x,i)=>ts.length?(ts[i]||0):(x.budget||1));const sw=w.reduce((a,b)=>a+b,0)||1;devs.forEach((x,i)=>x.share=off*w[i]/sw);};
+let devs;
+if(c.llm_host!=='pc'){const rpc=[c.pc_cuda&&GPU,c.pc_cpu&&PCR].filter(Boolean);const off=rpc.length?ngl:0;split(rpc,off);
+PH.share=1-off;PH.extra=emb+(off>=1?0:emb);if(rpc.length&&off>=1)rpc[rpc.length-1].extra=emb;devs=[...rpc,PH];}
+else{const gp=[GPU,...(c.phone_rpc?[PH]:[])];split(gp,ngl);PCR.share=1-ngl;PCR.extra=emb+(ngl>=1?0:emb);if(ngl>=1)GPU.extra=emb;devs=[...gp,PCR];}
+return devs.map(x=>({name:x.name,share:x.share,need:Math.round(lay*x.share+kv*x.share+(x.extra||0)+x.buf),budget:x.budget})).filter(x=>x.share>0||x.extra);}
+function memFit(p){if(!p)return null;let bad=p.filter(x=>x.budget&&x.need>x.budget),warn=p.filter(x=>x.budget&&x.need<=x.budget&&x.need>0.92*x.budget);return {bad,warn};}
+function memRender(){const p=memPlan(RC),el=$('memplan');if(!el)return;
+if(!p){el.innerHTML='';return;}const f=memFit(p);
+let h='<div class="mp">'+p.map(x=>{const pct=x.budget?Math.min(100,100*x.need/x.budget):0,cls=!x.budget?'':x.need>x.budget?'hot':x.need>0.92*x.budget?'warn':'';
+return `<span>${x.name}</span><div class="bar"><i class="${cls}" style="width:${pct}%"></i></div><span class="num">${gb(x.need)} / ${x.budget?gb(x.budget):'?'} ГБ</span>`;}).join('')+'</div>';
+if(f.bad.length)h+=`<div class="mpw">⚠ Не влезет в память: ${f.bad.map(x=>x.name+' — нужно ~'+gb(x.need)+' ГБ, есть ~'+gb(x.budget)+' ГБ').join('; ')}. Модель не загрузится, телефон может зависнуть. Уменьши контекст, включи q8_0/q4_0 KV или раздели слои на ПК.</div>`;
+else if(f.warn.length)h+=`<div class="mpw warn">Впритык: ${f.warn.map(x=>x.name).join(', ')} — запас меньше 8%.</div>`;
+h+=`<div class="dim small" style="margin-top:4px">оценка: веса ${esc((D.model_info||{}).name||'')} по доле слоёв + KV-кэш + буферы</div>`;
+el.innerHTML=h;
+document.querySelectorAll('#presets button').forEach((b,i)=>{const pf=memFit(memPlan({...RC,...PRESETS[i][1]}));const no=pf&&pf.bad.length;b.classList.toggle('nofit',!!no);
+b.title=no?'Не влезет в память: '+pf.bad.map(x=>x.name).join(', '):'';b.textContent=PRESETS[i][0]+(no?' ⚠':'');});}
+async function applyRoles(){rolesRead();const mf=memFit(memPlan(RC));
+if(mf&&mf.bad.length){if(!confirm('⚠ Эта конфигурация НЕ влезет в память:\n'+mf.bad.map(x=>x.name+': нужно ~'+gb(x.need)+' ГБ, есть ~'+gb(x.budget)+' ГБ').join('\n')+'\n\nМодель не загрузится, телефон может зависнуть. Всё равно применить?'))return;}
+else if(!confirm('Применить роли? llama-server перезапустится, модель загрузится заново (1–3 мин).'))return;
 $('rapply').disabled=true;$('rlog').textContent='…';
 const r=await post('/cluster-config',RC);if(!r.ok){$('rlog').textContent='❌ '+(r.error||'ошибка');$('rapply').disabled=false;return;}
 tick();scrollTo({top:0,behavior:'smooth'});
@@ -1612,8 +1708,11 @@ const head=run?'⏳ '+esc(w.title)+' — идёт':w.state==='done'?'✅ '+esc(w
 let h=`<h3 style="text-transform:none;letter-spacing:0;font-size:14px">${head}<span class="spacer"></span><span class="num muted">${mmss(w.sec)}</span>${run?'':`<button class="btn sm" style="margin-left:8px" onclick="SWHIDE=${w.started};$('swbox').style.display='none'">✕</button>`}</h3>`;
 h+='<div class="swsteps">'+st.map(x=>`<div class="swstep ${x.state}"><span class="ic">${SWIC[x.state]||''}</span><div>${esc(x.label)}${x.detail?`<div class="d">${esc(x.detail)}</div>`:''}</div><span class="num muted small">${x.sec!=null&&x.state!=='skip'?mmss(x.sec):''}</span></div>`).join('')+'</div>';
 if(run)h+=`<div class="swbar"><i style="width:${Math.round(100*(done+0.5)/Math.max(st.length,1))}%"></i></div><div class="dim small" style="margin-top:6px">Чат вернётся, когда модель загрузится и ответит на проверочный запрос. Страницу можно закрыть — процесс идёт на телефоне.</div>`;
+if(!run&&w.state==='failed'&&w.rollback)h+=`<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn primary sm" onclick="rollback()">↩ Вернуть рабочую конфигурацию</button><span class="muted small">${esc(w.rollback)}</span></div>`;
 box.innerHTML=h;if(run!==window._swRun){window._swRun=run;clearInterval(window._swT);if(run)window._swT=setInterval(tick,1500);}
 $('rapply').disabled=run;}
+async function rollback(){if(!confirm('Вернуть последнюю рабочую конфигурацию? Модель загрузится заново.'))return;
+const r=await post('/cluster-config',{rollback:true});if(!r.ok){toast('❌ '+esc(r.error||'ошибка'));return;}RDIRTY=false;tick();}
 function render2(d){swRender(d);
 const nodes=allNodes(d),me=nodes[0],isHead=me.role==='head',ll=d.llama||{},mm=ll.m||{},h=d.hist||{},srv=d.server||{};
 $('ts').textContent='обновлено '+d.ts;
@@ -1776,7 +1875,14 @@ class H(BaseHTTPRequestHandler):
             threading.Thread(target=node_action_worker, args=(node, action), daemon=True).start()
             self._send(json.dumps({'ok': True, 'action': action}), 'application/json')
         elif p == '/cluster-config':
-            c = {**cfg_load(), **{k: d[k] for k in CFG_DEFAULT if k in d}}
+            old = cfg_load()
+            if d.get('rollback'):                  # back to the last config that loaded and answered
+                try:
+                    with open(CLUSTER_GOOD) as f: d = json.load(f)
+                except Exception:
+                    self._send(json.dumps({'ok': False, 'error': 'нет сохранённой рабочей конфигурации'}), 'application/json')
+                    return
+            c = {**old, **{k: d[k] for k in CFG_DEFAULT if k in d}}
             for k in ('pc_cuda', 'pc_cpu', 'phone_rpc'): c[k] = bool(c[k])
             for k in CFG_TEXT: c[k] = str(c.get(k) or '').strip()
             if not c['kv']: c['kv'] = 'f16'
@@ -1790,13 +1896,18 @@ class H(BaseHTTPRequestHandler):
                     self._send(json.dumps({'ok': False, 'error': 'busy'}), 'application/json')
                     return
                 NODE_ACTION.update(state='running', log=[], action='roles', host='cluster', rc=None)
-            with open(CLUSTER_CFG + '.tmp', 'w') as f: json.dump(c, f, indent=1)
-            os.replace(CLUSTER_CFG + '.tmp', CLUSTER_CFG)
+            if not os.path.exists(CLUSTER_GOOD) and SWITCH['state'] != 'failed':
+                cfg_save(CLUSTER_GOOD, old)            # first Apply: what runs now is the known-good one
+            cfg_save(CLUSTER_CFG, c)
             def work():
                 def log(x):
                     with _lock: NODE_ACTION['log'].append(x)
                 try: rc = apply_config(c, log)
                 except Exception as e: log('ошибка: ' + str(e)); rc = 1
+                if rc == 0: cfg_save(CLUSTER_GOOD, c)
+                else:
+                    good = safe(lambda: json.load(open(CLUSTER_GOOD)), None)
+                    if good and cfg_desc(good) != cfg_desc(c): SWITCH['rollback'] = cfg_desc(good)
                 sw_end(rc == 0)
                 with _lock: NODE_ACTION.update(state='done' if rc == 0 else 'failed', rc=rc)
             threading.Thread(target=work, daemon=True).start()
