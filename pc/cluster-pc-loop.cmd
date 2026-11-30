@@ -38,6 +38,7 @@ rem Checks every 10 s; logs only when it (re)creates a forward or the phone goes
 :usb
 echo [%date% %time%] start usb>> "%LOG%\usb.log"
 set USBSTATE=
+set TC=0
 :usbloop
 if exist "%R%roles\usb.off" goto usbwait
 "%ADB%" -s %PHONE% get-state 2>nul | findstr /x device >nul
@@ -47,6 +48,13 @@ if errorlevel 1 (
   goto usbwait
 )
 set USBSTATE=on
+rem Termux killed without a reboot (MIUI): Termux:Boot will not fire, so open Termux; its ~/.bashrc
+rem runs ensure-head.sh, which restarts sshd, the monitor and llama-server. Checked every ~60 s.
+set /a TC+=1
+if %TC% geq 6 (
+  set TC=0
+  "%ADB%" -s %PHONE% shell pidof com.termux >nul 2>&1 || ("%ADB%" -s %PHONE% shell am start -n com.termux/.app.TermuxActivity >nul 2>&1 & echo [%date% %time%] termux not running - started it>> "%LOG%\usb.log")
+)
 "%ADB%" -s %PHONE% reverse --list 2>nul | findstr /c:"tcp:50120 tcp:50111" >nul || ("%ADB%" -s %PHONE% reverse tcp:50120 tcp:50111 >nul 2>&1 & echo [%date% %time%] reverse 50120-^>50111>> "%LOG%\usb.log")
 "%ADB%" -s %PHONE% reverse --list 2>nul | findstr /c:"tcp:50121 tcp:50110" >nul || ("%ADB%" -s %PHONE% reverse tcp:50121 tcp:50110 >nul 2>&1 & echo [%date% %time%] reverse 50121-^>50110>> "%LOG%\usb.log")
 "%ADB%" -s %PHONE% reverse --list 2>nul | findstr /c:"tcp:9092 tcp:9090" >nul || ("%ADB%" -s %PHONE% reverse tcp:9092 tcp:9090 >nul 2>&1 & echo [%date% %time%] reverse 9092-^>9090>> "%LOG%\usb.log")

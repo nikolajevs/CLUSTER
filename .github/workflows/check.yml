@@ -10,4 +10,4 @@ jobs:
       - name: Python syntax + dashboard JS (node --check)
         run: python3 tests/check_page.py
       - name: Shell syntax
-        run: sh -n head/llm/start-head.sh
+        run: sh -n head/llm/start-head.sh && sh -n head/llm/ensure-head.sh

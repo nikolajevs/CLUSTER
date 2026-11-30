@@ -18,27 +18,36 @@ touch "$LLM_DIR/HEAD"
 [ -f "$LLM_DIR/server.pid" ] && kill "$(cat "$LLM_DIR/server.pid")" 2>/dev/null && sleep 2
 pkill -x llama-server 2>/dev/null   # never pkill -f: it matches our own shell
 sleep 1
-# USB is up if the PC agent answers through adb reverse (9092) or the USB rpc port accepts.
-# The rpc port is probed only here, while our llama-server is down, so it disturbs nobody.
+# auto: USB only if (1) the PC agent answers through adb reverse (9092) -- a TCP connect to 5012x
+# is not enough, adbd keeps a stale listener after adb drops -- and (2) the PC rpc-servers already
+# hold this model in their -c cache (~/llm/rpc.warm, written by the monitor after a full load).
+# A cold load pushes GBs of weights and has killed adb mid-upload, so it always goes over Wi-Fi.
 pick_rpc() {
   python - "$1" "$(cat "$LLM_DIR/rpc.link" 2>/dev/null || echo auto)" <<'PY'
 import os, re, socket, sys, time, urllib.request
 args, mode = sys.argv[1], (sys.argv[2].strip() or 'auto')
 USB = {50111: 50120, 50120: 50120, 50110: 50121, 50121: 50121}
 WIFI = {50111: 50111, 50120: 50111, 50110: 50110, 50121: 50110}
-def tcp(p):
-    try: socket.create_connection(('127.0.0.1', p), 2).close(); return True
-    except OSError: return False
 def agent():
     try: return urllib.request.urlopen('http://127.0.0.1:9092/ping', timeout=3).status == 200
     except Exception: return False
-usb_up = None
-def use_usb(p):
-    global usb_up
-    if mode == 'usb': return True
-    if mode == 'wifi': return False
-    if usb_up is None: usb_up = agent()
-    return usb_up or tcp(p)
+def weights_key(a):
+    """What the rpc-servers' cache depends on: model, -ngl, -ts and which PC workers (not the link)."""
+    opt = lambda *f: next((m.group(1) for x in f for m in [re.search(r'(?:^|\s)' + re.escape(x) + r'\s+(\S+)', a)] if m), '')
+    m = re.search(r'--rpc\s+(\S+)', a)
+    pairs = sorted({('cuda' if int(p) in (50111, 50120) else 'cpu') if h == '127.0.0.1' and p.isdigit() and int(p) in USB else ep
+                    for ep in (m.group(1).split(',') if m else []) for h, _, p in [ep.rpartition(':')]})
+    return '|'.join([os.path.basename(opt('-m', '--model')), opt('-ngl', '--n-gpu-layers'), opt('-ts', '--tensor-split'), '+'.join(pairs)])
+key = weights_key(args)
+try: warm = open(os.path.expanduser('~/llm/rpc.warm')).read().strip() == key
+except OSError: warm = False
+why = mode
+if mode == 'usb': usb = True
+elif mode == 'wifi': usb = False
+else:
+    usb = warm and agent()
+    why = 'auto:' + ('usb' if usb else 'cold' if not warm else 'usb-down')
+def use_usb(p): return usb
 chosen = []
 def fix(m):
     out = []
@@ -54,7 +63,7 @@ new = re.sub(r'--rpc\s+(\S+)', fix, args)
 link = 'none' if not chosen else ('usb' if all(int(e[-5:]) >= 50120 for e in chosen) else
                                    'wifi' if all(int(e[-5:]) < 50120 for e in chosen) else 'mixed')
 open(os.path.expanduser('~/llm/rpc.active'), 'w').write(
-    '%s %s %d %s\n' % (link, ','.join(chosen) or '-', time.time(), mode))
+    '%s %s %d %s %s %s\n' % (link, ','.join(chosen) or '-', time.time(), mode, why, key.replace(' ', '_')))
 print(new)
 PY
 }
