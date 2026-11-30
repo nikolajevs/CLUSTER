@@ -93,6 +93,7 @@ def head_server(cmd):
         except Exception: pass
         try: os.unlink(os.path.expanduser('~/llm/server.pid'))
         except Exception: pass
+        subprocess.run(['pkill', '-x', 'llama-server'], capture_output=True, timeout=5)
         return True, ''
     if not os.path.exists(START_HEAD):
         return False, 'нет ~/llm/start-head.sh'

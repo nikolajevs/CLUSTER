@@ -17,9 +17,23 @@ sleep 1
 RC=0
 if [ -x "$BIN_DIR/llama-server" ]; then
   eval "set -- $(cat "$ARGS_FILE")"
-  LD_LIBRARY_PATH="$BIN_DIR" nohup "$BIN_DIR/llama-server" "$@" > "$LLM_DIR/server.log" 2>&1 &
+  : > "$LLM_DIR/server.log"
+  # Supervisor loop: llama-server exits at once if an --rpc endpoint is not up yet
+  # (e.g. head boots before the PC/workers), so restart it every 10 s until it stays.
+  # server.pid holds the loop; killing it (TERM) also stops llama-server.
+  (
+    trap '' HUP
+    trap 'kill $CH 2>/dev/null; exit 0' TERM INT
+    while :; do
+      LD_LIBRARY_PATH="$BIN_DIR" "$BIN_DIR/llama-server" "$@" >> "$LLM_DIR/server.log" 2>&1 &
+      CH=$!
+      wait $CH
+      echo "== llama-server exited (rc $?), restart in 10 s" >> "$LLM_DIR/server.log"
+      sleep 10 & wait $!
+    done
+  ) > /dev/null 2>&1 &
   echo $! > "$LLM_DIR/server.pid"
-  echo "llama-server started, pid $(cat "$LLM_DIR/server.pid")"
+  echo "llama-server started under restart loop, pid $(cat "$LLM_DIR/server.pid")"
 else
   echo "no $BIN_DIR/llama-server — llama-server skipped"
   RC=1
