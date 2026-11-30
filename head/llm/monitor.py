@@ -388,6 +388,9 @@ def temps():
         except ValueError: continue
         if 15 < v < 110: out.append({'zone': ty or z, 'c': round(v, 1)})
     out.sort(key=lambda x: -x['c'])
+    if not out:   # thermal zones hidden on some MIUI builds: at least the battery sensor
+        t = termux_api('termux-battery-status')
+        if t and t.get('temperature'): out.append({'zone': 'battery', 'c': round(t['temperature'], 1)})
     return out
 
 def mem():
@@ -399,6 +402,20 @@ def mem():
     st = m.get('SwapTotal', 0); sf = m.get('SwapFree', 0)
     return {'total': tot, 'used': tot - avail, 'avail': avail,
             'swap_total': st, 'swap_used': st - sf}
+
+_tapi = {}
+def termux_api(cmd, ttl=30):
+    """Cached Termux:API call (slow, and hangs without the Termux:API app). None if unavailable."""
+    c = _tapi.get(cmd)
+    if c and time.time() - c['ts'] < (600 if c['val'] is None else ttl):
+        return c['val']
+    val = None
+    if shutil.which(cmd):
+        try:
+            val = json.loads(subprocess.run([cmd], capture_output=True, text=True, timeout=8).stdout)
+        except Exception: val = None
+    _tapi[cmd] = {'val': val, 'ts': time.time()}
+    return val
 
 def batt_path():
     for name in ('battery', 'bms', 'Battery', 'BAT0'):
@@ -419,16 +436,15 @@ def battery():
          'health': round(100 * full / design, 1) if full and design else None}
     if cap is None:
         # Android blocks sysfs battery; try Termux:API
-        try:
-            o = subprocess.run(['termux-battery-status'], capture_output=True,
-                               text=True, timeout=8).stdout
-            t = json.loads(o)
+        t = termux_api('termux-battery-status')
+        if t:
             ma = round(t['current'] / 1000) if t.get('current') is not None else None
             v = round(t['voltage'] / 1000, 2) if t.get('voltage') is not None else None
             d.update(pct=t.get('percentage'), status=t.get('status'),
                      temp=t.get('temperature'), ma=ma, v=v,
                      w=round(abs(v * ma) / 1000, 2) if v and ma else None)
-        except Exception: pass
+        else:
+            d['hint'] = 'нужны приложение Termux:API и pkg install termux-api'
     return d
 
 def procs():
@@ -465,6 +481,12 @@ def net_counters():
         if name in IFACES:
             f = data.split()
             out[name] = {'rx': int(f[0]), 'tx': int(f[8])}
+    if not out:   # Android 10+: /proc/net/dev closed by SELinux, sysfs counters usually readable
+        for name in IFACES:
+            rx = read(f'/sys/class/net/{name}/statistics/rx_bytes')
+            tx = read(f'/sys/class/net/{name}/statistics/tx_bytes')
+            if rx and tx and rx.isdigit() and tx.isdigit():
+                out[name] = {'rx': int(rx), 'tx': int(tx)}
     return out
 
 def wifi_link():
@@ -473,6 +495,9 @@ def wifi_link():
             f = line.split()
             try: return float(f[2].rstrip('.'))
             except Exception: return None
+    w = termux_api('termux-wifi-connectioninfo', ttl=15)   # Android: /proc/net/wireless closed
+    if w and isinstance(w.get('rssi'), (int, float)) and w['rssi'] < 0:
+        return max(0, min(70, w['rssi'] + 110))   # dBm -> 0..70 like /proc/net/wireless
     return None
 
 # ---------- llama ----------
@@ -775,7 +800,7 @@ const u=(d.net||{}).rndis0;if(u)nr+=row('USB','↓'+u.rx_mb+' / ↑'+u.tx_mb+' �
 $('netrows').innerHTML=nr;
 const b=d.bat||{};
 $('bat').innerHTML=(b.pct??'–')+'<span class="unit"> % · '+(b.status||'')+'</span>';
-$('batrows').innerHTML=row('мощность',(b.w??'?')+' Вт')+row('напряжение',(b.v??'?')+' В')+row('ток',(b.ma??'?')+' мА')+row('циклов заряда',b.cycles??'?')+row('здоровье',(b.health??'?')+' %')+row('температура',(b.temp??'?')+' °C');
+$('batrows').innerHTML=row('мощность',(b.w??'?')+' Вт')+row('напряжение',(b.v??'?')+' В')+row('ток',(b.ma??'?')+' мА')+row('циклов заряда',b.cycles??'?')+row('здоровье',(b.health??'?')+' %')+row('температура',(b.temp??'?')+' °C')+(b.hint?'<div class="muted">'+b.hint+'</div>':'');
 let dk='';for(const[k,v]of Object.entries(d.disk||{})){const used=Math.round(100*(1-v.free_mb/v.total_mb));
 dk+=`<div class="row"><span>${k}</span><b>${(v.free_mb/1024).toFixed(1)} ГБ своб. из ${(v.total_mb/1024).toFixed(1)}</b></div><div class="bar"><i class="${used>85?'hot':used>70?'warn':''}" style="width:${used}%"></i></div>`;}
 $('disks').innerHTML=dk;
