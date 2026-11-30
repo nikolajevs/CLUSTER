@@ -49,6 +49,11 @@ target price ≤ 30 € incl. Vinted buyer fee (cheapest first).
 - Poco M4 Pro
 - Asus Zenfone 6, Sony Xperia 1 / 5
 - Oppo Reno 2, Find X2
+- Redmi Note 9 Pro Max (6–8 GB); Note 9T exists only with 4 GB, so it is not suitable
+- Poco M3 Pro / M4 Pro 5G (only 6+ GB versions)
+- Samsung Galaxy A32 / A33 / A34 (6–8 GB)
+- Realme 9 / 10 Pro
+- Motorola G84 / Edge 20 Lite (check RAM)
 
 Not suitable: "Lite" variants of other models (P30 Lite, Mate 20 Lite, Mi 8 Lite, Honor 20 Lite: 4 GB),
 Redmi 10C / 12C, Redmi Note 10 (base) and Note 10 5G usually 4 GB.
