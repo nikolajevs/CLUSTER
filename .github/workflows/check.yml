@@ -1,0 +1,13 @@
+name: check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Python syntax + dashboard JS (node --check)
+        run: python3 tests/check_page.py
+      - name: Shell syntax
+        run: sh -n head/llm/start-head.sh

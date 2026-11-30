@@ -1424,7 +1424,7 @@ const cur=a&&a.link==='usb'?'USB':a&&a.link==='wifi'?'Wi-Fi':a&&a.link==='mixed'
 $('linkpill').innerHTML=cur?`<span class="pill ${a.link==='usb'?'ok':'warn'}"><i></i>RPC по ${cur}</span>`:(d.cluster&&d.cluster.llm_host==='pc'?'<span class="pill">голова — ПК</span>':'');
 const row=(k,name,how)=>{const x=L[k]||{};const st=x.up==null?['','…']:x.up?['ok','работает']:['bad','нет связи'];
 return `<tr><td><b>${name}</b><div class="dim small">${how}</div></td><td class="r"><span class="pill ${st[0]}"><i></i>${st[1]}</span>${x.since?'<div class="dim small">с '+esc(x.since)+'</div>':''}</td><td class="r num">${x.rtt!=null?fmt(x.rtt,0)+' мс':'—'}<div class="dim small">${x.avg!=null?'~'+fmt(x.avg,0)+' за мин':''}</div></td></tr>`;};
-let h=`<table><tr><th>канал</th><th class="r">состояние</th><th class="r">пинг</th></tr>`+row('usb','🔌 USB','adb reverse · RPC :50120/:50121')+row('wifi','📶 Wi-Fi','ssh-туннели · RPC :50111/:50110')+'</table>';
+let h=`<table><tr><th>канал</th><th class="r">состояние</th><th class="r" style="padding-left:12px">пинг</th></tr>`+row('usb','🔌 USB','adb reverse · RPC :50120/:50121')+row('wifi','📶 Wi-Fi','ssh-туннели · RPC :50111/:50110')+'</table>';
 const mode={auto:'авто: USB, при обрыве Wi-Fi',usb:'только USB',wifi:'только Wi-Fi'}[(a&&a.mode)||(d.cluster||{}).link||'auto'];
 const kv=[['Режим',mode]];
 if(a)kv.push(['Сейчас llama-server',(cur||'без ПК')+(a.at?' · запущен '+a.at:'')]);
@@ -1433,7 +1433,7 @@ if(pl.tunnels)kv.push(['ПК: ssh-туннели',pl.tunnels.length?pl.tunnels.j
 h+='<div class="kv" style="margin-top:10px">'+kv.map(r=>`<span>${r[0]}</span><span title="${esc(r[1])}">${r[1]}</span>`).join('')+'</div>';
 if(a&&a.link==='wifi'&&(L.usb||{}).up&&a.mode!=='wifi')h+=`<div class="small" style="margin-top:8px;color:var(--warn)">USB снова доступен — перезапусти llama-server, чтобы перейти на него. <button class="btn sm" onclick="headAct('restart')">↻ На USB</button></div>`;
 if(L.event)h+=`<div class="small" style="margin-top:6px;color:var(--warn)">${esc(L.event)}</div>`;
-h+='<div class="chart" id="linkch" style="margin-top:10px"></div><div class="dim small legend"><span><i style="background:${css('--ok')}"></i>USB</span><span><i style="background:${css('--accent')}"></i>Wi-Fi</span> пинг агента ПК, последние 10 мин</div>';
+h+=`<div class="chart" id="linkch" style="margin-top:10px"></div><div class="dim small legend"><span><i style="background:${css('--ok')}"></i>USB</span><span><i style="background:${css('--accent')}"></i>Wi-Fi</span> пинг агента ПК, последние 10 мин</div>`;
 $('links').innerHTML=h;const n=Math.max((L.usb.hist||[]).length,(L.wifi.hist||[]).length);
 chart($('linkch'),{series:[{data:L.usb.hist||[],color:css('--ok'),name:'USB'},{data:L.wifi.hist||[],color:css('--accent'),name:'Wi-Fi'}],labels:Array.from({length:n},(_,i)=>'−'+((n-1-i)*5)+' с'),minMax:20,unit:'мс'});}
 function render2(d){
