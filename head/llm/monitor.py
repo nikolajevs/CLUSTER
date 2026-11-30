@@ -300,7 +300,7 @@ def poll_node(n):
                 'net': (d.get('net') or {}).get('wlan0') or {}, 'wifi_link': d.get('wifi_link'), 'wifi': d.get('wifi'),
                 'swap_used': m.get('swap_used'), 'swap_total': m.get('swap_total'),
                 'disk': d.get('disk') or {}, 'procs': (d.get('procs') or [])[:6],
-                'rpc_count': d.get('rpc_count'), 'mode': (d.get('self') or {}).get('mode'),
+                'rpc_count': d.get('rpc_count'), 'roles': d.get('roles'), 'mode': (d.get('self') or {}).get('mode'),
                 'url': node_url(n)}
     except Exception:
         return {**n, 'online': False, 'url': node_url(n)}
@@ -669,7 +669,7 @@ def llama_props():
     pr = http_json('http://127.0.0.1:8080/props', timeout=2) or {}
     if pr:
         mp = pr.get('model_path') or ''
-        v['model'] = os.path.basename(mp) or None
+        v['model'] = re.split(r'[\\/]', mp)[-1] or None
         gs = pr.get('default_generation_settings') or {}
         v['n_ctx'] = gs.get('n_ctx') or pr.get('n_ctx')
         v['build'] = pr.get('build_info')
@@ -679,14 +679,219 @@ def llama_props():
 def server_info():
     """Head only: how llama-server is configured (args file / systemd unit)."""
     if not os.path.exists(os.path.expanduser('~/llm/HEAD')): return None
-    txt = head_args_get()
-    m = re.search(r'ExecStart=(.*)', txt); line = m.group(1) if m else txt
+    c = safe(cfg_load, {}) or {}
+    if c.get('llm_host') == 'pc':
+        pc = next((n for n in NODES if n.get('kind') == 'pc'), {})
+        line = ((pc.get('roles') or {}).get('llm_args') or '')
+    else:
+        txt = head_args_get()
+        m = re.search(r'ExecStart=(.*)', txt); line = m.group(1) if m else txt
     opt = lambda f: (lambda mm: mm.group(1) if mm else None)(re.search(r'(?:^|\s)' + f + r'\s+(\S+)', line))
     model = opt('-m') or opt('--model')
-    return {'mode': head_mode(), 'model': os.path.basename(model) if model else None,
+    return {'mode': 'pc' if c.get('llm_host') == 'pc' else head_mode(),
+            'model': re.split(r'[\\/]', model)[-1] if model else None,
             'ngl': opt('-ngl') or opt('--n-gpu-layers'), 'ts': opt('-ts') or opt('--tensor-split'),
             'ctx': opt('-c') or opt('--ctx-size'), 'threads': opt('-t') or opt('--threads'),
             'rpc': rpc_list(line), 'args': line.strip()[-400:]}
+
+# ---------- cluster roles: who runs llama-server (head) and who serves RPC (workers) ----------
+# The phone's monitor is the control plane. The PC is reached only through the ssh -R tunnels it
+# opens to the phone: 9091 -> PC agent (monitor-pc.py), 50110/50111 -> PC rpc-servers,
+# 8081 -> PC llama-server. When the PC is head, this monitor relays phone:8080 -> 127.0.0.1:8081,
+# so the chat URL stays http://<phone>:8080/.
+CLUSTER_CFG = os.path.expanduser('~/llm/cluster.json')
+LLM_OFF = os.path.expanduser('~/llm/llm.off')         # start-head.sh skips llama-server while it exists
+PHONE_RPC_PORT = 50100                                 # MIUI blocks 50052-50053
+PC_RPC = {'pc_cuda': '127.0.0.1:50111', 'pc_cpu': '127.0.0.1:50110'}
+CFG_DEFAULT = {'llm_host': 'phone', 'pc_cuda': True, 'pc_cpu': True, 'phone_rpc': False,
+               'ngl': '99', 'ts': '13,7', 'ctx': '2048', 'threads': '2', 'model_phone': None}
+CFG_NUM = {'ngl': r'\d{1,3}', 'ctx': r'\d{3,6}', 'threads': r'\d{1,2}', 'ts': r'(\d+(\.\d+)?)(,\d+(\.\d+)?){0,7}|'}
+
+def cfg_load():
+    c = dict(CFG_DEFAULT)
+    try:
+        with open(CLUSTER_CFG) as f: c.update(json.load(f))
+    except Exception:
+        # first run: take the current llama-server args as the starting point
+        line = head_args_get()
+        opt = lambda f: (lambda m: m.group(1) if m else None)(re.search(r'(?:^|\s)' + f + r'\s+(\S+)', line))
+        eps = rpc_list(line)
+        c.update(pc_cuda=PC_RPC['pc_cuda'] in eps, pc_cpu=PC_RPC['pc_cpu'] in eps,
+                 ngl=opt('-ngl') or c['ngl'], ts=opt('-ts') or '', ctx=opt('-c') or c['ctx'],
+                 threads=opt('-t') or c['threads'], model_phone=opt('-m'))
+    if not c.get('model_phone'): c['model_phone'] = '$HOME/llm/qwen3b.gguf'
+    return c
+
+def cfg_check(c):
+    if c.get('llm_host') not in ('phone', 'pc'): return 'llm_host'
+    for k, rx in CFG_NUM.items():
+        if not re.fullmatch(rx, str(c.get(k, '')).strip()): return k
+    if not re.fullmatch(r'[A-Za-z0-9_./$-]+', c.get('model_phone') or ''): return 'model_phone'
+    return None
+
+def pc_node():
+    return next((n for n in nodes_load() if n.get('kind') == 'pc'), None)
+
+def pc_call(path, body=None, timeout=30):
+    n = pc_node()
+    if not n: raise RuntimeError('ПК нет в nodes.json')
+    url = f"http://{n['host']}:{n.get('port', 9091)}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+def phone_args(c):
+    eps = [PC_RPC[k] for k in ('pc_cuda', 'pc_cpu') if c.get(k)]
+    a = f"-m {c['model_phone']} --host 0.0.0.0 --port 8080 -t {c['threads']} -c {c['ctx']} -ngl {c['ngl']}"
+    if c.get('ts') and eps: a += f" -ts {c['ts']}"
+    if eps: a += ' --rpc ' + ','.join(eps)
+    return a + ' --metrics'
+
+def pc_args(c, model):
+    a = f'-m {model} --host 127.0.0.1 --port 8080 -c {c["ctx"]} -ngl {c["ngl"]}'
+    if c.get('phone_rpc'):
+        if c.get('ts'): a += f" -ts {c['ts']}"
+        a += f' --rpc {lan_ip_to("192.168.8.1")}:{PHONE_RPC_PORT}'
+    return a + ' --metrics'
+
+def phone_rpc(on, threads='2'):
+    pidf = os.path.expanduser('~/llm/rpc.pid')
+    pid = read(pidf)
+    try:
+        if pid: os.kill(int(pid), 15)
+    except Exception: pass
+    try: os.unlink(pidf)
+    except Exception: pass
+    if not on: return True
+    b = os.path.expanduser('~/llm/llama-b12845')
+    exe = next((f'{b}/{x}' for x in ('ggml-rpc-server', 'rpc-server') if os.access(f'{b}/{x}', os.X_OK)), None)
+    if not exe: return False
+    time.sleep(1)
+    p = subprocess.Popen([exe, '-H', '0.0.0.0', '-p', str(PHONE_RPC_PORT), '-t', str(threads), '-c'],
+                         stdout=open(os.path.expanduser('~/llm/rpc.log'), 'w'), stderr=subprocess.STDOUT,
+                         env={**os.environ, 'LD_LIBRARY_PATH': b}, start_new_session=True)
+    with open(pidf, 'w') as f: f.write(str(p.pid))
+    return True
+
+# phone:8080 -> 127.0.0.1:8081 (PC llama-server tunnel) while the PC is head
+_relay = {'sock': None}
+def relay(on):
+    if not on:
+        s = _relay['sock']; _relay['sock'] = None
+        if s:
+            try: s.close()
+            except Exception: pass
+        return
+    if _relay['sock']: return
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    for _ in range(10):          # llama-server may still be releasing :8080
+        try: srv.bind(('0.0.0.0', 8080)); break
+        except OSError: time.sleep(1)
+    else:
+        srv.close(); raise RuntimeError(':8080 занят')
+    srv.listen(16); _relay['sock'] = srv
+    def pipe(a, b):
+        try:
+            while True:
+                x = a.recv(65536)
+                if not x: break
+                b.sendall(x)
+        except Exception: pass
+        finally:
+            for s in (a, b):          # shutdown wakes the opposite pipe thread blocked in recv
+                try: s.shutdown(socket.SHUT_RDWR)
+                except Exception: pass
+                try: s.close()
+                except Exception: pass
+    def accept():
+        while _relay['sock'] is srv:
+            try: c, _ = srv.accept()
+            except Exception: break
+            try: u = socket.create_connection(('127.0.0.1', 8081), timeout=5); u.settimeout(None)
+            except Exception: c.close(); continue
+            threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+            threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+    threading.Thread(target=accept, daemon=True).start()
+
+def apply_config(c, log):
+    """Bring phone + PC to the roles in c. Returns 0 on success."""
+    pc_ok = pc_node() is not None
+    if c['llm_host'] == 'phone':
+        if pc_ok:
+            try:
+                r = pc_call('/roles', {'llm': False, 'rpc-cuda': bool(c['pc_cuda']), 'rpc-cpu': bool(c['pc_cpu'])})
+                log('ПК: ' + (', '.join(r.get('log') or []) or 'без изменений') if r.get('ok') else 'ПК: ' + r.get('error', '?'))
+                if c['pc_cuda'] or c['pc_cpu']: time.sleep(12)      # loops restart rpc-servers every 10 s
+            except Exception as e:
+                log('ПК недоступен: ' + str(e)); return 1
+        relay(False); phone_rpc(False)
+        try: os.unlink(LLM_OFF)
+        except Exception: pass
+        head_args_set(phone_args(c))
+        ok, err = head_server('restart')
+        log('телефон: llama-server ' + ('перезапущен — модель загружается' if ok else 'ошибка: ' + err))
+        return 0 if ok else 1
+    # PC is head
+    if not pc_ok: log('ПК нет в nodes.json'); return 1
+    open(LLM_OFF, 'w').close()
+    head_server('stop'); log('телефон: llama-server остановлен')
+    if c['phone_rpc']:
+        log('телефон: rpc-server :%d ' % PHONE_RPC_PORT + ('запущен' if phone_rpc(True, c['threads']) else 'нет бинарника'))
+    else:
+        phone_rpc(False)
+    try:
+        st = pc_call('/api', timeout=10).get('roles') or {}
+        if not st.get('model'): log('на ПК нет модели llm-dl\\qwen7b.gguf'); return 1
+        r = pc_call('/roles', {'rpc-cuda': False, 'rpc-cpu': False, 'llm': True,
+                               'llm_args': pc_args(c, st['model']), 'restart': True})
+        if not r.get('ok'): log('ПК: ' + r.get('error', '?')); return 1
+        log('ПК: ' + ', '.join(r.get('log') or []))
+    except Exception as e:
+        log('ПК недоступен: ' + str(e)); return 1
+    try: relay(True); log('чат :8080 на телефоне → llama-server на ПК')
+    except Exception as e: log('relay: ' + str(e)); return 1
+    return 0
+
+def cluster_boot():
+    """Monitor start: restore relay / phone rpc for a saved PC-head config."""
+    if not os.path.exists(os.path.expanduser('~/llm/HEAD')) or not os.path.exists(CLUSTER_CFG): return
+    c = cfg_load()
+    if c['llm_host'] == 'pc':
+        if c['phone_rpc'] and rpc_state() != 'up': phone_rpc(True, c['threads'])
+        try: relay(True)
+        except Exception: pass
+
+# ---------- watchdog: llama-server can hang with /health=200 when an RPC tunnel dies ----------
+WATCH = {'state': 'idle', 'fails': 0, 'last': None, 'restarted': None}
+def watchdog_loop():
+    time.sleep(120)
+    while True:
+        try:
+            if os.path.exists(os.path.expanduser('~/llm/HEAD')):
+                ll = LAST.get('llama') or {}
+                if ll.get('state') == 'up' and not ll.get('slots_busy'):
+                    t0 = time.time(); ok = False
+                    try:
+                        req = urllib.request.Request('http://127.0.0.1:8080/completion',
+                              data=json.dumps({'prompt': 'Hi', 'n_predict': 1, 'cache_prompt': False}).encode(),
+                              headers={'Content-Type': 'application/json'})
+                        with urllib.request.urlopen(req, timeout=180) as r: ok = r.status == 200
+                    except Exception: ok = False
+                    WATCH.update(last=time.strftime('%H:%M:%S'), state='ok' if ok else 'fail',
+                                 ms=round(1000 * (time.time() - t0)), fails=0 if ok else WATCH['fails'] + 1)
+                    cool = WATCH['restarted'] and time.time() - WATCH['restarted'] < 600
+                    if WATCH['fails'] >= 2 and not cool:
+                        c = cfg_load()
+                        if c['llm_host'] == 'pc':
+                            try: pc_call('/roles', {'llm': True, 'restart': True,
+                                                    'llm_args': (pc_call('/api').get('roles') or {}).get('llm_args')})
+                            except Exception: pass
+                        else:
+                            head_server('restart')
+                        WATCH.update(restarted=time.time(), fails=0, state='restarted')
+        except Exception: pass
+        time.sleep(120)
 
 # ---------- sampler ----------
 def safe(fn, default):
@@ -737,7 +942,9 @@ def sample_loop():
                  'enabled': not os.path.exists(os.path.expanduser('~/llm/disabled')),
                  'self': {'name': device_name(), 'role': 'head' if os.path.exists(os.path.expanduser('~/llm/HEAD')) else 'worker', 'host': '127.0.0.1', 'mode': head_mode()},
                  'head_url': read(os.path.expanduser('~/llm/head.url')),
-                 'server': safe(server_info, None)}
+                 'server': safe(server_info, None),
+                 'cluster': safe(cfg_load, None) if os.path.exists(os.path.expanduser('~/llm/HEAD')) else None,
+                 'watchdog': dict(WATCH)}
         except Exception as e:
             d = {'ts': time.strftime('%H:%M:%S'), 'error': str(e),
                  'temps': [], 'mem': {}, 'bat': {}, 'procs': [], 'llama': {'state': '?'},
@@ -853,6 +1060,22 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
 #installlog{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;font:11px/1.4 ui-monospace,monospace;max-height:180px;overflow:auto;white-space:pre-wrap;display:none;margin-top:10px}
 #qrbox{background:#fff;border-radius:10px;padding:10px;display:table;margin:10px auto}#qrbox svg{display:block}
 .empty{color:var(--dim);font-size:12px;padding:6px 0}
+#roles{margin-bottom:12px}
+.rgrid{display:grid;grid-template-columns:minmax(260px,1.1fr) minmax(240px,1fr) minmax(240px,1fr);gap:14px}
+.choice{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.opt{border:1px solid var(--line);background:var(--panel2);border-radius:10px;padding:10px;cursor:pointer;text-align:left;color:var(--text);font:inherit}
+.opt b{display:block;font-size:14px}.opt span{font-size:11px;color:var(--muted)}
+.opt.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset;background:color-mix(in srgb,var(--accent) 8%,var(--panel))}
+.chk{display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;cursor:pointer;font-size:13px}
+.chk input{accent-color:var(--accent);width:16px;height:16px}
+.chk.dis{opacity:.4;pointer-events:none}
+.fields{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.fields label{font-size:11px;color:var(--muted)}
+.fields input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:6px 8px;font:inherit;font-size:13px}
+.presets{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.sub{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
+#rlog{font:11px/1.5 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;margin-top:8px;max-height:120px;overflow:auto}
+@media (max-width:900px){.rgrid{grid-template-columns:1fr}}
 @media (max-width:560px){.wrap{padding:12px}.kpis{grid-template-columns:repeat(2,1fr)}.kpis .card:last-child{grid-column:1/-1}.kpi .v{font-size:22px}.metrics{grid-template-columns:repeat(2,1fr)}.nodes,.charts,.details{grid-template-columns:1fr}.kpi .v{font-size:24px}.gpu .row{grid-template-columns:repeat(2,1fr)}}
 </style><script src="/qr.js"></script></head><body><div class="wrap">
 
@@ -870,6 +1093,37 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
 
 <section class="grid kpis" id="kpis"></section>
 <section class="grid nodes" id="nodes"></section>
+
+<section class="card" id="roles" style="display:none">
+  <h3>🎛 Роли кластера<span class="spacer"></span><span class="dim" id="wdog" style="text-transform:none;letter-spacing:0;font-weight:500"></span></h3>
+  <div class="presets" id="presets"></div>
+  <div class="rgrid">
+    <div><div class="sub">Голова (llama-server, чат :8080)</div>
+      <div class="choice">
+        <button class="opt" data-h="phone" onclick="setHost('phone')"><b>📱 Телефон</b><span>Note 8 Pro, CPU</span></button>
+        <button class="opt" data-h="pc" onclick="setHost('pc')"><b>💻 ПК</b><span>llama-server CUDA, RTX 3050</span></button>
+      </div>
+      <div class="sub" style="margin-top:12px">Параметры</div>
+      <div class="fields">
+        <div><label>-ngl слоёв</label><input id="f_ngl" inputmode="numeric"></div>
+        <div><label>-ts доли</label><input id="f_ts" placeholder="13,7"></div>
+        <div><label>-c контекст</label><input id="f_ctx" inputmode="numeric"></div>
+        <div><label>-t потоки 📱</label><input id="f_threads" inputmode="numeric"></div>
+      </div>
+    </div>
+    <div><div class="sub">Воркеры (RPC)</div>
+      <label class="chk" id="c_pc_cuda"><input type="checkbox" id="f_pc_cuda"> 💻 ПК GPU — CUDA rpc-server</label>
+      <label class="chk" id="c_pc_cpu"><input type="checkbox" id="f_pc_cpu"> 💻 ПК CPU — rpc-server</label>
+      <label class="chk" id="c_phone_rpc"><input type="checkbox" id="f_phone_rpc"> 📱 Телефон — rpc-server :50100</label>
+      <div class="dim small" id="rhint"></div>
+    </div>
+    <div><div class="sub">Будет запущено</div>
+      <code id="rprev" style="white-space:pre-wrap"></code>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px"><button class="btn primary" id="rapply" onclick="applyRoles()">Применить</button><span class="muted small" id="rdirty"></span></div>
+      <div id="rlog"></div>
+    </div>
+  </div>
+</section>
 
 <div class="charts-head">
   <h2>История</h2>
@@ -984,6 +1238,37 @@ gpu:d.gpu,disk:d.disk||{},procs:d.procs||[],enabled:d.enabled,freq:d.freq,
 hist:{t:h.t||[],cpu:h.cpu||[],mem:h.mem||[],tmax:h.tmax||[],rx:h.rx||[],tx:h.tx||[],tg:h.tg||[]},step:3,url:'#'};}
 function allNodes(d){const me=selfNode(d);const isHead=me.role==='head';return isHead?[me,...(d.nodes||[]).map(n=>({...n,step:5,kind:n.kind||(n.mode==='windows'?'pc':'phone')}))]:[me];}
 
+/* ---------- cluster roles ---------- */
+let RC=null,RDIRTY=false;
+const PRESETS=[
+ ['📱 + 💻 GPU + CPU',{llm_host:'phone',pc_cuda:true,pc_cpu:true,phone_rpc:false,ngl:'99',ts:'13,7'}],
+ ['📱 + 💻 GPU',{llm_host:'phone',pc_cuda:true,pc_cpu:false,phone_rpc:false,ngl:'99',ts:''}],
+ ['📱 один',{llm_host:'phone',pc_cuda:false,pc_cpu:false,phone_rpc:false,ngl:'0',ts:''}],
+ ['💻 один (CUDA)',{llm_host:'pc',phone_rpc:false,ngl:'20',ts:''}],
+ ['💻 + 📱',{llm_host:'pc',phone_rpc:true,ngl:'99',ts:'3,1'}]];
+function rolesInit(c){if(RDIRTY||!c)return;RC={...c};
+['ngl','ts','ctx','threads'].forEach(k=>$('f_'+k).value=RC[k]??'');['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>$('f_'+k).checked=!!RC[k]);rolesView();}
+function rolesRead(){['ngl','ts','ctx','threads'].forEach(k=>RC[k]=$('f_'+k).value.trim());['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>RC[k]=$('f_'+k).checked);}
+function setHost(h){RC.llm_host=h;RDIRTY=true;rolesView();}
+function preset(i){Object.assign(RC,PRESETS[i][1]);RDIRTY=true;['ngl','ts'].forEach(k=>$('f_'+k).value=RC[k]);['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>{if(k in PRESETS[i][1])$('f_'+k).checked=!!RC[k]});rolesView();}
+function rolesView(){if(!RC)return;const ph=RC.llm_host==='phone';
+document.querySelectorAll('#roles .opt').forEach(b=>b.classList.toggle('on',b.dataset.h===RC.llm_host));
+$('c_pc_cuda').classList.toggle('dis',!ph);$('c_pc_cpu').classList.toggle('dis',!ph);$('c_phone_rpc').classList.toggle('dis',ph);
+rolesRead();
+const eps=[RC.pc_cuda&&'127.0.0.1:50111 (ПК GPU)',RC.pc_cpu&&'127.0.0.1:50110 (ПК CPU)'].filter(Boolean);
+let pv;if(ph){pv='📱 llama-server -t '+RC.threads+' -c '+RC.ctx+' -ngl '+RC.ngl+(RC.ts&&eps.length?' -ts '+RC.ts:'')+(eps.length?'\n   --rpc '+eps.join(', '):'\n   (без RPC, только телефон)');
+pv+='\n💻 '+([RC.pc_cuda&&'rpc-cuda',RC.pc_cpu&&'rpc-cpu'].filter(Boolean).join(' + ')||'ничего');}
+else{pv='💻 llama-server (CUDA) -c '+RC.ctx+' -ngl '+RC.ngl+(RC.phone_rpc&&RC.ts?' -ts '+RC.ts:'')+(RC.phone_rpc?'\n   --rpc телефон:50100':'')+'\n📱 '+(RC.phone_rpc?'rpc-server :50100 -t '+RC.threads:'только монитор')+', чат :8080 → ПК';}
+$('rprev').textContent=pv;
+$('rhint').textContent=ph?'-ts делит слои между: '+[...(RC.pc_cuda?['ПК GPU']:[]),...(RC.pc_cpu?['ПК CPU']:[]),'телефон'].join(' : '):'-ts делит слои между: ПК GPU'+(RC.phone_rpc?' : телефон':'')+' · модель 4.7 ГБ, VRAM 4 ГБ — без телефона ставь -ngl ~20';
+$('rdirty').textContent=RDIRTY?'есть несохранённые изменения':'';}
+async function applyRoles(){rolesRead();if(!confirm('Применить роли? llama-server перезапустится, модель загрузится заново (1–3 мин).'))return;
+$('rapply').disabled=true;$('rlog').textContent='…';
+const r=await post('/cluster-config',RC);if(!r.ok){$('rlog').textContent='❌ '+(r.error||'ошибка');$('rapply').disabled=false;return;}
+clearInterval(actTimer);actTimer=setInterval(async()=>{try{const s=await (await fetch('/node-action-status')).json();$('rlog').textContent=s.log.join('\n');
+if(s.state!=='running'){clearInterval(actTimer);$('rapply').disabled=false;RDIRTY=false;$('rlog').textContent+='\n'+(s.state==='done'?'✅ готово':'❌ ошибка');rolesView();}}catch(e){}},1500);}
+document.addEventListener('input',e=>{if(e.target.closest&&e.target.closest('#roles')){RDIRTY=true;rolesView();}});
+
 /* ---------- render ---------- */
 function kpi(label,val,unit,sub,sp){return `<div class="card kpi"><h3>${label}</h3><div class="v num">${val}<span class="u">${unit||''}</span></div><div class="s">${sub||''}</div>${sp||''}</div>`;}
 function metric(label,val,unit,pct,w,h,cls){return `<div class="m"><div class="l">${label}</div><div class="x num">${val}<small> ${unit||''}</small></div>${pct!=null?`<div class="bar"><i class="${cls??lvl(pct,w,h)}" style="width:${Math.max(0,Math.min(100,pct))}%"></i></div>`:''}</div>`;}
@@ -1033,6 +1318,8 @@ k+=kpi('🧮 Сгенерировано',mm.tokens_predicted_total!=null?Math.ro
 k+=kpi('🖧 Ноды',on.length+'<span class="u">/ '+nodes.length+'</span>','',nodes.map(n=>`<span style="color:var(${n.online?'--ok':'--bad'})">●</span> ${esc(n.name).slice(0,14)}`).join(' &nbsp;'));
 k+=kpi('🧠 Память кластера',gb(ramU),'/ '+gb(ramT)+' ГБ',vT?'VRAM '+gb(vU)+' / '+gb(vT)+' ГБ':'',`<div class="bar"><i class="${lvl(100*ramU/(ramT||1),75,90)}" style="width:${100*ramU/(ramT||1)}%"></i></div>`);
 $('kpis').innerHTML=k;
+if(d.cluster&&isHead){$('roles').style.display='';if(!$('presets').innerHTML)$('presets').innerHTML=PRESETS.map((p,i)=>`<button class="btn sm" onclick="preset(${i})">${p[0]}</button>`).join('');rolesInit(d.cluster);
+const w=d.watchdog||{};$('wdog').textContent=w.last?'сторож: '+(w.state==='ok'?'✓ отвечает':w.state==='restarted'?'↻ перезапустил':'✗ не отвечает')+' · '+w.last:'';}
 $('nodes').innerHTML=nodes.map(n=>nodeCard(n,isHead)).join('');
 /* chart node selector */
 if(!nodes.find(n=>n.host===SEL))SEL='self';
@@ -1168,6 +1455,29 @@ class H(BaseHTTPRequestHandler):
                 NODE_ACTION.update(state='running', log=[], action=action, host=host, rc=None)
             threading.Thread(target=node_action_worker, args=(node, action), daemon=True).start()
             self._send(json.dumps({'ok': True, 'action': action}), 'application/json')
+        elif p == '/cluster-config':
+            c = {**cfg_load(), **{k: d[k] for k in CFG_DEFAULT if k in d}}
+            for k in ('pc_cuda', 'pc_cpu', 'phone_rpc'): c[k] = bool(c[k])
+            for k in ('ngl', 'ts', 'ctx', 'threads'): c[k] = str(c[k]).strip()
+            bad = cfg_check(c)
+            if bad:
+                self._send(json.dumps({'ok': False, 'error': 'неверное поле: ' + bad}), 'application/json')
+                return
+            with _lock:
+                if NODE_ACTION['state'] == 'running':
+                    self._send(json.dumps({'ok': False, 'error': 'busy'}), 'application/json')
+                    return
+                NODE_ACTION.update(state='running', log=[], action='roles', host='cluster', rc=None)
+            with open(CLUSTER_CFG + '.tmp', 'w') as f: json.dump(c, f, indent=1)
+            os.replace(CLUSTER_CFG + '.tmp', CLUSTER_CFG)
+            def work():
+                def log(x):
+                    with _lock: NODE_ACTION['log'].append(x)
+                try: rc = apply_config(c, log)
+                except Exception as e: log('ошибка: ' + str(e)); rc = 1
+                with _lock: NODE_ACTION.update(state='done' if rc == 0 else 'failed', rc=rc)
+            threading.Thread(target=work, daemon=True).start()
+            self._send(json.dumps({'ok': True}), 'application/json')
         elif p == '/head-action':
             action = d.get('action')
             if action not in ('restart', 'stop'):
@@ -1179,7 +1489,15 @@ class H(BaseHTTPRequestHandler):
                     return
                 NODE_ACTION.update(state='running', log=[], action='llama-' + action, host='head', rc=None)
             def work():
-                ok, err = head_server(action)
+                c = safe(cfg_load, {}) or {}
+                if c.get('llm_host') == 'pc':          # llama-server lives on the PC
+                    try:
+                        st = (pc_call('/api', timeout=10).get('roles') or {})
+                        r = pc_call('/roles', {'llm': action == 'restart', 'restart': True, 'llm_args': st.get('llm_args')})
+                        ok, err = bool(r.get('ok')), r.get('error', '')
+                    except Exception as e: ok, err = False, str(e)
+                else:
+                    ok, err = head_server(action)
                 with _lock:
                     NODE_ACTION['log'].append(f'llama-server {action}: ' + ('ok' if ok else err))
                     NODE_ACTION.update(state='done' if ok else 'failed', rc=0 if ok else 1)
@@ -1194,6 +1512,8 @@ class H(BaseHTTPRequestHandler):
             self._send('not found', 'text/plain', 404)
 
 if __name__ == '__main__':
+    safe(cluster_boot, None)
+    threading.Thread(target=watchdog_loop, daemon=True).start()
     threading.Thread(target=sample_loop, daemon=True).start()
     threading.Thread(target=nodes_loop, daemon=True).start()
     ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()

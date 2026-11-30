@@ -25,7 +25,7 @@ CLUSTER/
 │   ├── llm/          — monitor.py, join.sh, qr.js, nodes.json, служебные скрипты головы
 │   ├── systemd/      — юниты systemd, sudoers для монитора, конфиг journald (для Linux-головы)
 │   └── termux-boot/  — автозапуск головы в Termux (redmi-head.sh)
-├── pc/              — monitor-pc.py: агент монитора для Windows-ПК (ПК в таблице кластера)
+├── pc/              — monitor-pc.py (агент монитора + управление ролями ПК), cluster-pc.ps1, cluster-pc-loop.cmd
 ├── worker/
 │   ├── llm/          — start-worker.sh, head.url
 │   └── termux-boot/  — автозапуск Termux:Boot (redmi-cluster.sh)
@@ -93,6 +93,27 @@ Wi-Fi, процессы, число `ggml-rpc-server`). Голова читае�
 CPU на Android 10+: `/proc/stat` закрыт, поэтому загрузка ядер считается по `cpuidle/state*/time`
 (время простоя ядра из sysfs). Сеть на голове MIUI: `/proc/net/dev` и `/sys/class/net` закрыты; остаётся
 `ip -s link` (`pkg install iproute2`).
+
+## Роли кластера (кто голова, кто воркер)
+
+В dashboard головы есть панель «🎛 Роли кластера»: голова (где работает llama-server) — телефон или ПК,
+воркеры — CUDA/CPU rpc-server на ПК или rpc-server на телефоне (:50100), плюс `-ngl`, `-ts`, `-c`, `-t`
+и готовые пресеты. «Применить» сохраняет `~/llm/cluster.json` и перестраивает кластер:
+
+- **голова — телефон**: `server.args` собирается заново, ПК включает/выключает роли `rpc-cuda`/`rpc-cpu`;
+- **голова — ПК**: на телефоне создаётся `~/llm/llm.off` (start-head.sh не поднимает llama-server),
+  ПК запускает `llama-win-cuda\llama-server.exe` с аргументами из `llm.args` (роль `llm`), телефон по
+  желанию даёт rpc-server :50100, а монитор телефона пробрасывает `:8080` → туннель `127.0.0.1:8081` на
+  ПК — адрес чата не меняется.
+
+ПК управляется через туннель монитора (`POST /roles` у `monitor-pc.py`): роли в `cluster-pc-loop.cmd`
+пропускаются, пока есть `roles\<роль>.off`, а llama-server запускается только при `roles\llm.on`.
+Скрипты ПК лежат в `pc/` (`cluster-pc.ps1`, `cluster-pc-loop.cmd`).
+
+Сторож: раз в 2 мин, когда llama-server свободен, монитор головы просит у него 1 токен; два отказа подряд
+(например, умер RPC-туннель, а `/health` всё ещё 200) → перезапуск llama-server. На Termux-голове в
+`$PREFIX/etc/ssh/sshd_config` стоит `ClientAliveInterval 15` и `ClientAliveCountMax 4`, чтобы зависшие
+туннельные сессии освобождали порты примерно за минуту.
 
 ## Подключение ноды
 
