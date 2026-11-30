@@ -93,11 +93,20 @@ def net_bytes():
             return int(nums[0]), int(nums[1])
     return None
 
-def wifi_link():
+def wifi_info():
+    """netsh in any UI language: 'Signal : 87%', 'Receive rate (Mbps) : 433', 'Band : 5 GHz'."""
+    out = {}
     for line in run(['netsh', 'wlan', 'show', 'interfaces']).splitlines():
-        m = re.match(r'\s*\S[^:]*:\s*(\d+)\s*%\s*$', line)   # "Signal : 87%" in any UI language
-        if m: return round(int(m.group(1)) * 0.7)          # % -> 0..70 like /proc/net/wireless
-    return None
+        key, _, val = line.partition(' :')
+        val = val.strip()
+        if 'pct' not in out and re.fullmatch(r'\d+\s*%', val): out['pct'] = int(val.rstrip('% '))
+        elif 'speed' not in out and 'Mbps' in key and re.fullmatch(r'[\d.]+', val): out['speed'] = round(float(val))
+        elif 'band' not in out and re.fullmatch(r'[\d.]+\s*GHz', val): out['band'] = val.replace('GHz', 'ГГц')
+    return out or None
+
+def wifi_link():
+    w = wifi_info() or {}
+    return round(w['pct'] * 0.7) if 'pct' in w else None   # % -> 0..70 like /proc/net/wireless
 
 def disk():
     try:
@@ -125,7 +134,9 @@ def sample_loop():
                                 'rx_mb': nb[0] // 2**20, 'tx_mb': nb[1] // 2**20}
             if now - slow['ts'] > 10:      # slower probes every ~10 s
                 pl = procs()
-                slow.update(ts=now, procs=pl[:6], wifi=wifi_link(), disk=disk(),
+                wi = wifi_info() or {}
+                slow.update(ts=now, procs=pl[:6], wifi=round(wi['pct'] * 0.7) if 'pct' in wi else None,
+                            wifi_info=wi or None, disk=disk(),
                             rpc=sum(1 for x in pl if x['name'].lower() in ('ggml-rpc-server', 'rpc-server')))
             g = gpu()
             temps = [{'zone': 'GPU', 'c': g['temp']}] if g and g.get('temp') is not None else []
@@ -134,7 +145,7 @@ def sample_loop():
                  'freq': [None, None], 'load': [], 'uptime_h': round(k32.GetTickCount64() / 3.6e6, 1),
                  'temps': temps, 'mem': m, 'bat': battery(), 'procs': slow['procs'],
                  'llama': {'state': 'down'}, 'rpc': 'up' if slow['rpc'] else 'down', 'rpc_count': slow['rpc'],
-                 'net': net, 'wifi_link': slow['wifi'], 'disk': slow['disk'], 'gpu': g, 'enabled': True,
+                 'net': net, 'wifi_link': slow['wifi'], 'wifi': slow['wifi_info'], 'disk': slow['disk'], 'gpu': g, 'enabled': True,
                  'self': {'name': os.environ.get('COMPUTERNAME', 'PC'), 'role': 'worker',
                           'host': '127.0.0.1', 'mode': 'windows'}}
             with _lock:

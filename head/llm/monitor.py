@@ -297,7 +297,7 @@ def poll_node(n):
                 'tg': (d.get('hist', {}).get('tg') or [0])[-1],
                 'uptime_h': d.get('uptime_h'), 'gpu': d.get('gpu'),
                 'cores': d.get('cores') or [], 'temps': tp[:6], 'load': d.get('load') or [],
-                'net': (d.get('net') or {}).get('wlan0') or {}, 'wifi_link': d.get('wifi_link'),
+                'net': (d.get('net') or {}).get('wlan0') or {}, 'wifi_link': d.get('wifi_link'), 'wifi': d.get('wifi'),
                 'swap_used': m.get('swap_used'), 'swap_total': m.get('swap_total'),
                 'disk': d.get('disk') or {}, 'procs': (d.get('procs') or [])[:6],
                 'rpc_count': d.get('rpc_count'), 'mode': (d.get('self') or {}).get('mode'),
@@ -599,6 +599,16 @@ def net_counters():
         except Exception: pass
     return out
 
+def wifi_info():
+    """Wi-Fi details for the UI: rssi dBm, link speed, band (Termux:API on Android)."""
+    w = termux_api('termux-wifi-connectioninfo', ttl=15) or {}
+    out = {}
+    if isinstance(w.get('rssi'), (int, float)) and w['rssi'] < 0: out['rssi'] = w['rssi']
+    if w.get('link_speed_mbps'): out['speed'] = w['link_speed_mbps']
+    f = w.get('frequency_mhz')
+    if f: out['band'] = '5 ГГц' if f > 4900 else '2.4 ГГц'
+    return out or None
+
 def wifi_link():
     for line in (read('/proc/net/wireless') or '').split('\n'):
         if line.strip().startswith('wlan0:'):
@@ -723,7 +733,7 @@ def sample_loop():
                  'load': safe(loadavg, []), 'uptime_h': safe(uptime_h, None),
                  'temps': tp, 'mem': m, 'bat': safe(battery, {}), 'procs': safe(procs, []),
                  'llama': ll, 'rpc': safe(rpc_state, '?'), 'net': net,
-                 'wifi_link': safe(wifi_link, None), 'disk': safe(disk, {}),
+                 'wifi_link': safe(wifi_link, None), 'wifi': safe(wifi_info, None), 'disk': safe(disk, {}),
                  'enabled': not os.path.exists(os.path.expanduser('~/llm/disabled')),
                  'self': {'name': device_name(), 'role': 'head' if os.path.exists(os.path.expanduser('~/llm/HEAD')) else 'worker', 'host': '127.0.0.1', 'mode': head_mode()},
                  'head_url': read(os.path.expanduser('~/llm/head.url')),
@@ -969,7 +979,7 @@ svg.addEventListener('mouseleave',()=>{tip.style.display='none';xh.style.display
 function selfNode(d){const h=d.hist||{},m=d.mem||{},b=d.bat||{},g=(d.net||{}).wlan0||{},s=d.self||{};
 return {host:'self',name:s.name||'head',role:s.role||'head',kind:s.mode==='windows'?'pc':'phone',online:true,cpu:d.cpu,cores:d.cores||[],cores_kind:d.cores_kind,
 tmax:(d.temps||[])[0]?.c,temps:d.temps||[],mem_used:m.used,mem_total:m.total,mem_pct:m.total?Math.round(100*m.used/m.total):null,swap_used:m.swap_used,swap_total:m.swap_total,
-bat:b.pct,bat_status:b.status,bat_w:b.w,bat_temp:b.temp,bat_hint:b.hint,llama:(d.llama||{}).state,rpc:d.rpc,net:g,wifi_link:d.wifi_link,uptime_h:d.uptime_h,load:d.load||[],
+bat:b.pct,bat_status:b.status,bat_w:b.w,bat_temp:b.temp,bat_hint:b.hint,llama:(d.llama||{}).state,rpc:d.rpc,net:g,wifi_link:d.wifi_link,wifi:d.wifi,uptime_h:d.uptime_h,load:d.load||[],
 gpu:d.gpu,disk:d.disk||{},procs:d.procs||[],enabled:d.enabled,freq:d.freq,
 hist:{t:h.t||[],cpu:h.cpu||[],mem:h.mem||[],tmax:h.tmax||[],rx:h.rx||[],tx:h.tx||[],tg:h.tg||[]},step:3,url:'#'};}
 function allNodes(d){const me=selfNode(d);const isHead=me.role==='head';return isHead?[me,...(d.nodes||[]).map(n=>({...n,step:5,kind:n.kind||(n.mode==='windows'?'pc':'phone')}))]:[me];}
@@ -977,6 +987,10 @@ function allNodes(d){const me=selfNode(d);const isHead=me.role==='head';return i
 /* ---------- render ---------- */
 function kpi(label,val,unit,sub,sp){return `<div class="card kpi"><h3>${label}</h3><div class="v num">${val}<span class="u">${unit||''}</span></div><div class="s">${sub||''}</div>${sp||''}</div>`;}
 function metric(label,val,unit,pct,w,h,cls){return `<div class="m"><div class="l">${label}</div><div class="x num">${val}<small> ${unit||''}</small></div>${pct!=null?`<div class="bar"><i class="${cls??lvl(pct,w,h)}" style="width:${Math.max(0,Math.min(100,pct))}%"></i></div>`:''}</div>`;}
+function wifiText(n){const w=n.wifi||{};const pct=w.pct??(n.wifi_link!=null?Math.round(100*n.wifi_link/70):null);
+if(w.rssi==null&&pct==null)return '—';
+const q=w.rssi!=null?(w.rssi>=-55?'отличный':w.rssi>=-67?'хороший':w.rssi>=-75?'средний':'слабый'):(pct>=80?'отличный':pct>=60?'хороший':pct>=40?'средний':'слабый');
+return [w.rssi!=null?w.rssi+' dBm':pct+' %',q,w.speed?w.speed+' Мбит/с':null,w.band||null].filter(Boolean).join(' · ');}
 function nodeCard(n,isHead){
 const role=n.kind==='pc'?'pc':n.role;const on=n.online;
 let h=`<div class="card node ${on&&n.enabled!==false?'':'off'}"><div class="top"><span class="dot ${on?'on':''}"></span><span class="name" title="${esc(n.name)}">${esc(n.name)}</span><span class="badge ${role}">${role==='pc'?'ПК':role==='head'?'голова':'воркер'}</span><span class="spacer"></span>`;
@@ -988,7 +1002,7 @@ h+='<div class="metrics">'+metric('CPU',fmt(n.cpu,0),'%',n.cpu,70,90)+metric('RA
 if((n.cores||[]).length)h+=`<div class="cores" title="${n.cores_kind==='freq'?'частота ядер':'загрузка ядер'}">${n.cores.map(v=>`<div><i style="height:${Math.max(2,Math.min(100,v))}%"></i></div>`).join('')}</div>`;
 const g=n.gpu;if(g)h+=`<div class="gpu"><div class="t">🎮 ${esc(g.name||'GPU')}</div><div class="row num"><div><span class="muted">загрузка</span><b>${fmt(g.util)}%</b></div><div><span class="muted">VRAM</span><b>${gb(g.mem_used)}/${gb(g.mem_total)}</b></div><div><span class="muted">темп.</span><b>${fmt(g.temp)}°</b></div><div><span class="muted">мощн.</span><b>${g.w!=null?fmt(g.w,0)+' Вт':'—'}</b></div></div><div class="bar"><i style="width:${g.mem_total?100*g.mem_used/g.mem_total:0}%;background:var(--violet)"></i></div></div>`;
 const net=n.net||{};
-h+=`<div class="kv"><span>Сеть ↓/↑</span><span>${fmt(net.rx_kbs,1)} / ${fmt(net.tx_kbs,1)} КБ/с</span><span>Wi-Fi</span><span>${n.wifi_link!=null?Math.round(100*n.wifi_link/70)+' %':'—'}</span>`
+h+=`<div class="kv"><span>Сеть ↓/↑</span><span>${fmt(net.rx_kbs,1)} / ${fmt(net.tx_kbs,1)} КБ/с</span><span>Wi-Fi сигнал</span><span title="уровень приёма Wi-Fi">${wifiText(n)}</span>`
 +(n.bat!=null?`<span>Батарея</span><span>${esc(n.bat_status||'')}${n.bat_w!=null?' · '+fmt(n.bat_w,1)+' Вт':''}</span>`:'')
 +((n.load||[]).length?`<span>Load</span><span>${n.load.join(' ')}</span>`:'')+`<span>Uptime</span><span>${n.uptime_h!=null?(n.uptime_h>=48?fmt(n.uptime_h/24,1)+' дн':fmt(n.uptime_h,1)+' ч'):'—'}</span></div>`;
 if(isHead&&n.role!=='head'&&n.kind!=='pc'&&n.host!=='self'){const a=n.rpc==='up'?'stop':'start';
