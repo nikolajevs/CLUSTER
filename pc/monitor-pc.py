@@ -111,7 +111,20 @@ def links():
     ps = run(['powershell', '-NoProfile', '-Command',
               "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | ForEach-Object { $_.CommandLine }"], timeout=20)
     out['tunnels'] = sorted(set(re.findall(r'-R\s+127\.0\.0\.1:(\d+):', ps)))
+    out['rpc_cache_mb'] = rpc_cache_mb()
     return out
+
+def rpc_cache_mb():
+    """Size of the rpc-servers' -c weight cache; ~0 means the next load uploads every weight."""
+    base = os.environ.get('LLAMA_CACHE') or os.path.join(os.environ.get('LOCALAPPDATA', ''), 'llama.cpp')
+    d = os.path.join(base, 'rpc')
+    if not os.path.isdir(d): return None          # unknown location: the head then trusts its own marker
+    tot = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            try: tot += os.path.getsize(os.path.join(root, f))
+            except OSError: pass
+    return tot // 2**20
 
 LINKS_PC = {}
 def links_loop():                  # own thread: adb + powershell take seconds

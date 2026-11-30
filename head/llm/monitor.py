@@ -933,7 +933,8 @@ PC_AGENT = {'usb': 9092, 'wifi': 9091}
 LINK_HIST = 120                                       # 5 s samples -> 10 min
 LINKS = {'usb': {'up': None, 'rtt': None, 'down_n': 0, 'since': None, 'hist': []},
          'wifi': {'up': None, 'rtt': None, 'down_n': 0, 'since': None, 'hist': []},
-         'active': None, 'event': None, 'failover_at': None}
+         'active': None, 'event': None, 'failover_at': None, 'usb_up_at': None, 'gen': None, 'gen_at': 0}
+RPC_WARM = os.path.expanduser('~/llm/rpc.warm')   # weights key the PC rpc-servers hold in their -c cache
 
 def ping_agent(port, timeout=3):
     """Round trip of GET /ping through a tunnel, ms; None if the PC agent did not answer."""
@@ -953,7 +954,8 @@ def rpc_active():
     if len(t) < 3: return None
     try: at = time.strftime('%H:%M:%S', time.localtime(int(t[2])))
     except Exception: at = None
-    return {'link': t[0], 'eps': [] if t[1] == '-' else t[1].split(','), 'at': at, 'mode': t[3] if len(t) > 3 else 'auto'}
+    return {'link': t[0], 'eps': [] if t[1] == '-' else t[1].split(','), 'at': at, 'start': int(t[2]) if t[2].isdigit() else 0,
+            'mode': t[3] if len(t) > 3 else 'auto', 'why': t[4] if len(t) > 4 else None, 'key': t[5] if len(t) > 5 else None}
 
 def pc_port(n):
     """Port of the PC agent: its own (Wi-Fi tunnel) unless only USB answers."""
@@ -970,6 +972,8 @@ def links_loop():
                 if up != L['up']: L['since'] = time.strftime('%H:%M:%S')
                 L.update(up=up, rtt=rtt, down_n=0 if up else L['down_n'] + 1)
                 L['hist'].append(rtt); del L['hist'][:-LINK_HIST]
+            if not LINKS['usb']['up']: LINKS['usb_up_at'] = None
+            elif not LINKS['usb_up_at']: LINKS['usb_up_at'] = now
             head = os.path.exists(os.path.expanduser('~/llm/HEAD'))
             c = safe(cfg_load, {}) if head else {}
             LINKS['active'] = rpc_active() if head and c.get('llm_host') == 'phone' else None
@@ -982,8 +986,36 @@ def links_loop():
                 LINKS['failover_at'] = now
                 LINKS['event'] = time.strftime('%H:%M:%S') + ' USB пропал — llama-server перезапущен через Wi-Fi'
                 head_server('restart')
+            links_cache(a, now)
+            if head and head_mode() == 'termux' and now - LINKS.get('sshd_at', 0) > 60:
+                LINKS['sshd_at'] = now        # sshd carries the Wi-Fi tunnels; bring it back if it died
+                if subprocess.run(['pgrep', '-x', 'sshd'], capture_output=True, timeout=5).returncode == 1:
+                    subprocess.run(['sshd'], capture_output=True, timeout=15)
+                    LINKS['event'] = time.strftime('%H:%M:%S') + ' sshd не работал — запущен заново'
         except Exception: pass
         time.sleep(5)
+
+def links_cache(a, now):
+    """Warm-cache bookkeeping and the automatic return from Wi-Fi to USB."""
+    if not a or not a.get('key') or os.path.exists(LLM_OFF): return
+    loaded = (http_json('http://127.0.0.1:8080/health', timeout=3) or {}).get('status') == 'ok'
+    pc = pc_node() and next((n for n in NODES if n.get('kind') == 'pc'), {})
+    cache = ((pc or {}).get('links') or {}).get('rpc_cache_mb')
+    if cache is not None and cache < 500:                   # PC cache emptied: next load is cold again
+        try: os.unlink(RPC_WARM)
+        except OSError: pass
+    elif loaded and (read(RPC_WARM) or '').strip() != a['key']:
+        with open(RPC_WARM, 'w') as f: f.write(a['key'] + '\n')   # full load done: the rpc-servers hold it now
+    # back to USB: loaded over Wi-Fi with a warm cache, USB up for 2 min, nobody generating for 2 min
+    gen = (LAST.get('llama') or {}).get('m', {}).get('tokens_predicted_total')
+    if gen != LINKS['gen']: LINKS.update(gen=gen, gen_at=now)
+    last = max(LINKS['failover_at'] or 0, a.get('start') or 0)
+    if (a.get('link') == 'wifi' and a.get('mode') == 'auto' and loaded and (read(RPC_WARM) or '').strip() == a['key']
+            and LINKS['usb_up_at'] and now - LINKS['usb_up_at'] > 120 and now - LINKS['gen_at'] > 120
+            and not (LAST.get('llama') or {}).get('slots_busy') and now - last > 600):
+        LINKS['failover_at'] = now
+        LINKS['event'] = time.strftime('%H:%M:%S') + ' USB стабилен, кэш на ПК тёплый — llama-server перезапущен через USB'
+        head_server('restart')
 
 def links_view():
     v = {k: {kk: L[kk] for kk in ('up', 'rtt', 'since')} for k, L in ((k, LINKS[k]) for k in PC_AGENT)}
@@ -991,7 +1023,9 @@ def links_view():
         h = [x for x in LINKS[k]['hist'][-12:] if x is not None]
         v[k]['avg'] = round(sorted(h)[len(h) // 2], 1) if h else None        # median of the last minute
         v[k]['hist'] = LINKS[k]['hist']
-    return {**v, 'active': LINKS['active'], 'event': LINKS['event']}
+    a = LINKS['active'] or {}
+    return {**v, 'active': LINKS['active'], 'event': LINKS['event'],
+            'warm': bool(a.get('key')) and (read(RPC_WARM) or '').strip() == a.get('key')}
 
 # ---------- sampler ----------
 def safe(fn, default):
@@ -1427,11 +1461,12 @@ return `<tr><td><b>${name}</b><div class="dim small">${how}</div></td><td class=
 let h=`<table><tr><th>канал</th><th class="r">состояние</th><th class="r" style="padding-left:12px">пинг</th></tr>`+row('usb','🔌 USB','adb reverse · RPC :50120/:50121')+row('wifi','📶 Wi-Fi','ssh-туннели · RPC :50111/:50110')+'</table>';
 const mode={auto:'авто: USB, при обрыве Wi-Fi',usb:'только USB',wifi:'только Wi-Fi'}[(a&&a.mode)||(d.cluster||{}).link||'auto'];
 const kv=[['Режим',mode]];
-if(a)kv.push(['Сейчас llama-server',(cur||'без ПК')+(a.at?' · запущен '+a.at:'')]);
+if(a)kv.push(['Сейчас llama-server',(cur||'без ПК')+(a.at?' · запущен '+a.at:'')+(a.why==='auto:cold'?' · холодный кэш → Wi-Fi':a.why==='auto:usb-down'?' · USB не отвечал':'')]);
+if(a&&a.key)kv.push(['Кэш весов на ПК',(L.warm?'тёплый — перезапуск пойдёт по USB':'холодный — первая загрузка по Wi-Fi')+(pl.rpc_cache_mb!=null?' · '+gb(pl.rpc_cache_mb)+' ГБ':'')]);
 if(pl.adb!=null)kv.push(['ПК: USB-телефон',pl.adb==='device'?'подключён'+(pl.reverse&&pl.reverse.length?' · reverse '+pl.reverse.join(', '):''):esc(pl.adb||'нет')]);
 if(pl.tunnels)kv.push(['ПК: ssh-туннели',pl.tunnels.length?pl.tunnels.join(', '):'нет']);
 h+='<div class="kv" style="margin-top:10px">'+kv.map(r=>`<span>${r[0]}</span><span title="${esc(r[1])}">${r[1]}</span>`).join('')+'</div>';
-if(a&&a.link==='wifi'&&(L.usb||{}).up&&a.mode!=='wifi')h+=`<div class="small" style="margin-top:8px;color:var(--warn)">USB снова доступен — перезапусти llama-server, чтобы перейти на него. <button class="btn sm" onclick="headAct('restart')">↻ На USB</button></div>`;
+if(a&&a.link==='wifi'&&(L.usb||{}).up&&a.mode==='auto'&&L.warm)h+=`<div class="small" style="margin-top:8px;color:var(--warn)">USB доступен — монитор сам вернётся на него, когда USB простоит 2 мин и модель 2 мин без запросов. <button class="btn sm" onclick="headAct('restart')">↻ На USB сейчас</button></div>`;
 if(L.event)h+=`<div class="small" style="margin-top:6px;color:var(--warn)">${esc(L.event)}</div>`;
 h+=`<div class="chart" id="linkch" style="margin-top:10px"></div><div class="dim small legend"><span><i style="background:${css('--ok')}"></i>USB</span><span><i style="background:${css('--accent')}"></i>Wi-Fi</span> пинг агента ПК, последние 10 мин</div>`;
 $('links').innerHTML=h;const n=Math.max((L.usb.hist||[]).length,(L.wifi.hist||[]).length);
