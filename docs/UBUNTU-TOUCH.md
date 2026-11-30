@@ -125,3 +125,21 @@ USB-кабель больше не обязателен. SIM Tele2 (LTE) в те
   и `Get-NetIPAddress -AddressFamily IPv4` (адрес компьютера в сети 10.42.0.x).
 - Временный сервер раздачи ключа (порт 8000) остановлен, правило фаервола не создавалось
   (node.exe уже разрешён в Windows Firewall).
+
+## Что в репозитории осталось от Ubuntu Touch
+
+Сейчас голова работает в Termux (см. [README](../README.md)), но код для Linux-головы не удалён:
+
+- **`monitor.py` до сих пор умеет systemd-режим.** Если есть `/etc/systemd/system/llama-server.service` и `systemctl`,
+  он управляет llama-server через `sudo systemctl` и правит `--rpc` прямо в юните. Иначе работает Termux-режим
+  (`~/llm/server.args` и `start-head.sh`).
+- `head/systemd/`: `llama-server.service`, `redmi-monitor.service`, `journal-vacuum.{service,timer}`,
+  `journald-size-cap.conf`, `sudoers-cluster-monitor` (NOPASSWD для монитора).
+- `head/llm/rpc-on.sh` (добавить `--rpc` в юнит) и `sudoers.sh` (вернуть sudoers после OTA). Им нужен sudo-пароль
+  в переменной `SUDO_PASS`, в репозитории его нет.
+- `head/llm/check-dist.sh`, `load-check.sh`, `worker-mem.sh`, `sudo-check.sh`, `restart-mon.sh`, `set-headurl.sh`:
+  диагностика и обслуживание воркера Note 13 (адрес 192.168.8.124 зашит в скрипты).
+- `join.sh` по-прежнему ставит воркер и на Linux-телефон (`wget -qO- http://<HEAD>:9090/join.sh | sh`,
+  сборка `ubuntu-arm64`, автозапуск через systemd при sudo без пароля).
+- `docs/openstore-apps.txt`: список приложений из OpenStore.
+- `logs/head/`: бенчмарк и лог llama-server того времени.

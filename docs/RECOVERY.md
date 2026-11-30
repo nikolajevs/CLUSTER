@@ -1,59 +1,80 @@
-# Восстановление Redmi Note 8 Pro (begonia) — план и инструменты
+# Восстановление Redmi Note 8 Pro (begonia)
 
-Дата: 2026-11-29. Ситуация: после прошивки несовместимого TWRP телефон ушёл в цикл,
-затем чёрный экран / нет реакции (вероятно, разряд батареи после циклов).
-**Загрузчик (preloader/lk) НЕ прошивался — цел.** Телефон восстанавливаем.
-
-## Что прошито (и что НЕ трогали)
-Прошивали: recovery (twrp-a9.img, потом rom-twrp.img), vbmeta (сначала самодельный
-vbmeta-disabled.img flags=3, потом rom-vbmeta.img), dtbo (rom-dtbo.img).
-НЕ трогали: preloader, lk, lk2, boot, nvram, nvdata, protect1/2, persist, proinfo.
-
-## Активы для восстановления (на ПК, C:\Users\igors\Desktop\redmi)
-- `backup-head/partitions/*.img` — дампы nvram(64M), nvdata(64M), nvcfg(32M),
-  protect1/2(8M), persist(70M), proinfo(3M). **IMEI и калибровки целы.**
-- `rom-*.img` — извлечены из lineage-begonia.zip: boot, dtbo, vbmeta, recovery, twrp.
-- В самом `lineage-begonia.zip` есть ВСЕ родные образы: lk.img, preloader_ufs.img,
-  md1img, tee, scp, sspm, spmfw, gz, cam_vpu, audio_dsp, logo.bin.
-- `unbrick/mtkclient/` — mtkclient V2.1.4 (bkerler), зависимости установлены.
-  libusb через `libusb_package` (pip). Запуск: `$env:PYUSB_BACKEND='libusb_package'`.
-- `platform-tools/` — adb/fastboot.
+**Итог (30.11.2026):** телефон восстановлен на официальный MIUI 12.5.15 (Android 11, EEA), IMEI и связь
+работают, телефон снова голова кластера (Termux, см. [README](../README.md)). Ниже описано, как это было сделано и
+что делать, если повторится.
 
 ## Устройство
-- begonia_eea (Европа), MT6785 (Helio G90T), anti=1, unlocked=yes, secure=no.
-- Прошивка была Android 10 (QQ3A.200805.001), UT 24.04 поверх Halium 10.
-- BROM VID_0E8D PID_0003 (COM3) — компьютер помнит этот режим.
 
-## Путь 1: если появится fastboot
-Восстановить родную загрузку образами из ROM (они совместимы между собой):
-```
-fastboot flash vbmeta rom-vbmeta.img
-fastboot flash dtbo rom-dtbo.img
-fastboot flash boot rom-boot.img
-fastboot flash recovery rom-recovery.img
-fastboot reboot
-```
-Если не грузится — прошить полный комплект firmware из zip (lk, preloader, tee, scp...).
-**ВНИМАНИЕ: preloader/lk шить только осознанно — это загрузчик, риск кирпича.**
-Но anti=1 и образы из той же ROM (новее текущей A10) → downgrade-кирпича не будет.
+- begonia_eea (Европа), MT6785 (Helio G90T), память UFS, загрузчик разблокирован, anti=1.
+- До 29.11 стояла Ubuntu Touch 24.04 поверх Halium 10 (см. [UBUNTU-TOUCH.md](UBUNTU-TOUCH.md)).
 
-## Путь 2: BROM (mtkclient) — если fastboot нет
-1. Выключить телефон (Power 30 сек).
-2. Зажать ОБЕ громкости (вверх+вниз) и подключить USB к ПК → BROM (VID_0E8D PID_0003).
-   Либо: `mtk.py crash` / exploit для MT6785 (без auth, begonia уязвим).
-3. Поймать порт: `python mtkclient/mtk.py printkeys` или `mtk.py r recovery recovery.img`.
-4. Восстановить разделы: `mtk.py w recovery rom-recovery.img`, `w vbmeta`, `w dtbo`, `w boot`.
-5. При потере IMEI: `mtk.py w nvram backup-head/partitions/nvram.img` (и nvdata/nvcfg/protect).
-6. Полный сброс к заводскому Android: прошить stock fastboot ROM через mtkclient/SP Flash Tool.
+## Как было
 
-## Драйверы Windows для BROM
-Нужен MediaTek VCOM / libusb-win32 драйвер на VID_0E8D&PID_0003.
-Если mtkclient не видит — установить через Zadig (libusb-win32) на COM3-устройство.
+1. **29.11: кирпич.** После прошивки несовместимого TWRP (recovery, затем vbmeta и dtbo из lineage-begonia.zip)
+   телефон ушёл в цикл, потом в чёрный экран.
+2. **BROM, загрузочная цепочка.** Через mtkclient (BROM-эксплойт, DA с настройками DRAM из стокового preloader)
+   в одной USB-сессии записана стоковая цепочка из официальной прошивки: `lk`, `lk2`, `tee1/2`, `sspm_1/2`,
+   `gz1/2`, `scp1/2`, `spmfw` и preloader в `boot1`/`boot2`. Скрипт `unbrick\fix_boot.py` с планом
+   `fix_plan.json` до записи сверяет размеры разделов GPT, бэкапит всё, что трогает, и проверяет каждую запись
+   чтением. После этого телефон загрузился в fastboot.
+3. **Официальная прошивка.** Fastboot-прошивка `begonia_eea_global_images_V12.5.15.0.RGGEUXM_20220826.0000.00_11.0_eea`
+   залита её же `flash_all.bat` (`stock\run_flash_all.cmd` подставляет fastboot из `platform-tools`). Данные
+   стираются, загрузчик остаётся разблокированным.
+4. **IMEI.** Разделы nvram, nvdata, nvcfg, protect1 и protect2 записали из бэкапа `backup-head`, но на MIUI после
+   этого падал модем. Причина: бэкап снят под Ubuntu Touch, и в ext4-образах nvdata и protect1 не было
+   SELinux-меток. Исправлено так: метки проставлены в копиях образов на ПК, и через BROM записаны только nvdata и
+   protect1. Результат: «ALL PARTITIONS WRITTEN AND VERIFIED», IMEI вернулся.
 
-## Зарядка
-После циклов батарея могла сесть в ноль. Зарядка в розетку 30 мин, лампочка моргала
-(зарядный контроллер жив). Не трогать кнопки во время зарядки.
+## Если IMEI пропадёт снова
 
-## Ключевой вывод
-begonia восстанавливается через mtkclient даже из "кирпича" (много случаев на XDA).
-Пока цел preloader и есть BROM — телефон не потерян. Главное — зарядить и поймать режим.
+**Никогда не писать сырые `backup-head\partitions\nvdata.img` и `protect1.img`:** в них нет меток, модем упадёт.
+Размеченные nvdata и protect1 лежат в `relabel\work\`, писать нужно их.
+
+Если понадобится разметить образы заново:
+
+- Нужен `debugfs` из e2fsprogs (через Cygwin, `C:\cygwin64`) и скрипт `relabel\labels.py`. Без `--apply` он только
+  показывает, сколько inode без метки или с чужой меткой.
+- Метки взяты из `vendor_file_contexts` стоковой прошивки (`relabel\ctx\`):
+
+  | Образ | Монтируется в | Метка |
+  |---|---|---|
+  | nvdata | `/mnt/vendor/nvdata` | `u:object_r:nvdata_file:s0` |
+  | protect1 | `/mnt/vendor/protect_f` | `u:object_r:protect_f_data_file:s0`, а для `/tee` — `u:object_r:tkcore_protect_data_file:s0` |
+  | protect2 | `/mnt/vendor/protect_s` | `u:object_r:protect_s_data_file:s0` |
+  | nvcfg | `/mnt/vendor/nvcfg` | `u:object_r:nvcfg_file:s0` |
+
+  ```
+  python labels.py work\nvdata.img u:object_r:nvdata_file:s0 --apply
+  python labels.py work\protect1.img u:object_r:protect_f_data_file:s0 --tee u:object_r:tkcore_protect_data_file:s0 --apply
+  ```
+
+- Запись в BROM: сначала снять текущее состояние (`mtk.py r nvdata now\nvdata.img`, то же для protect1), затем
+  `mtk.py w nvdata work\nvdata.img` и `mtk.py w protect1 work\protect1.img`, и проверить запись чтением.
+
+## BROM на этом телефоне
+
+- Телефон выключен, зажать **только Vol+** и вставить USB-кабель. Обе кнопки громкости дают fastboot, а не BROM.
+- В диспетчере устройств BROM виден как VID_0E8D PID_0003. Драйвер libusb ставится через Zadig.
+- mtkclient на этом ПК чувствителен к порту: если не проходит рукопожатие или auth, нужно попробовать другой
+  USB-порт, без хабов.
+- Перед запуском mtkclient: `$env:PYUSB_BACKEND='libusb_package'` (libusb из pip-пакета `libusb_package`).
+
+## Что лежит на ПК (`C:\Users\igors\Desktop\redmi`)
+
+| Папка или файл | Что это |
+|---|---|
+| `stock\` | Официальная fastboot-прошивка V12.5.15.0.RGGEUXM, `run_flash_all.cmd`, логи |
+| `unbrick\mtkclient\` | mtkclient (bkerler) с установленными зависимостями |
+| `unbrick\fix_boot.py`, `fix_plan.json`, `backup-bootchain\` | Восстановление загрузочной цепочки из BROM и бэкап того, что было до записи |
+| `backup-head\partitions\` | Сырые дампы nvram, nvdata, nvcfg, protect1/2, persist, proinfo под Ubuntu Touch. nvdata и protect1 напрямую не писать |
+| `relabel\work\` | Копии IMEI-разделов; nvdata и protect1 в них размечены и 30.11 записаны в телефон |
+| `relabel\labels.py`, `relabel\ctx\` | Скрипт разметки и `vendor_file_contexts` |
+| `now\` | Состояния IMEI-разделов на каждом шаге (до стирания, до записи с метками) и логи |
+| `platform-tools\` | adb, fastboot |
+| `lineage-begonia.zip`, `rom-*.img`, `twrp-*.img`, `vbmeta-disabled.img` | То, с чего начался кирпич. TWRP-образы не шить |
+
+## Главное
+
+begonia восстанавливается через mtkclient даже из полного кирпича, пока доступен BROM. Загрузочную цепочку и
+прошивку можно вернуть из официального fastboot-архива, а IMEI — из `relabel\work\`.

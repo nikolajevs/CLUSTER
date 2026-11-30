@@ -1,6 +1,31 @@
-# GPU на Redmi Note 8 Pro (Mali-G76, Helio G90T) — итоги исследования
+# GPU на телефонах кластера — итоги исследования
 
-Дата: 2026-11-29. Статус: **OpenCL-драйвер работает, llama.cpp на GPU пока не запущен** (упёрлись в несовместимость libc). Все скрипты экспериментов — в `experiments/`.
+## Итог (30.11.2026): GPU телефонов не используется
+
+Голова считает только на CPU, а единственный GPU кластера — RTX 3050 на ПК (CUDA rpc-server, см. [README](../README.md)).
+
+| Телефон | GPU | Что проверено | Вывод |
+|---|---|---|---|
+| Redmi Note 8 Pro (голова), стоковый MIUI, Android 11 | Mali-G76 MC4, драйвер r26p0 | Vulkan; OpenCL с vendor-библиотеками, скопированными в `~/llm/gpu/mali` | **Тупик.** Vulkan только 1.1, а llama.cpp нужен 1.2. OpenCL 2.1 работает, но OpenCL-бэкенд llama.cpp b12845 принимает только Adreno и Intel (у Mali subgroup 8) |
+| Redmi Note 8 Pro под Ubuntu Touch (до 29.11) | Mali-G76, драйвер r20p0 | Всё, что описано ниже | **Тупик.** Vulkan без ICD-интерфейса, OpenCL упёрся в Termux-libc ↔ bionic |
+| Redmi Note 13 (из кластера убран) | Adreno 610 | Vulkan, OpenCL | **Тупик.** Vulkan 1.1 без `VK_KHR_16bit_storage`; OpenCL-ядра Adreno роняют компилятор, generic-ядра в ~20 раз медленнее CPU |
+
+Без нового подхода (другой драйвер или другой бэкенд) пробовать снова не стоит.
+
+Замер на Redmi Note 13 (Adreno 610), Qwen2.5-3B Q4_K_M, т/с:
+
+| Режим | pp64 | tg32 |
+|---|---|---|
+| **CPU `-t 4` (был принят для воркера)** | **7.49** | **5.07** |
+| CPU `-t 8` | 8.87 | 4.28 |
+| GPU OpenCL generic + clamp + `-fa 0` | 0.39 | 0.25 |
+
+---
+
+# Архив: Mali-G76 под Ubuntu Touch (29.11.2026)
+
+Статус на тот момент: OpenCL-драйвер работал, llama.cpp на GPU не запустился (несовместимость libc). Все скрипты
+экспериментов лежат в `experiments/`.
 
 ## Железо и доступ
 - GPU: ARM Mali-G76 MC4 (Bifrost), драйвер `libGLES_mali.so` версии **r20p0** (Android 9/10 эпоха).
