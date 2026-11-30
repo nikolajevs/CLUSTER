@@ -25,6 +25,7 @@ CLUSTER/
 │   ├── llm/          — monitor.py, join.sh, qr.js, nodes.json, служебные скрипты головы
 │   ├── systemd/      — юниты systemd, sudoers для монитора, конфиг journald (для Linux-головы)
 │   └── termux-boot/  — автозапуск головы в Termux (redmi-head.sh)
+├── pc/              — monitor-pc.py: агент монитора для Windows-ПК (ПК в таблице кластера)
 ├── worker/
 │   ├── llm/          — start-worker.sh, head.url
 │   └── termux-boot/  — автозапуск Termux:Boot (redmi-cluster.sh)
@@ -79,6 +80,19 @@ mkdir -p ~/llm ~/.termux/boot
 #                 head/termux-boot/redmi-head.sh → ~/.termux/boot/ (chmod +x)
 sh ~/llm/start-head.sh      # llama-server :8080 + монитор :9090
 ```
+
+## ПК в мониторе
+
+На ПК (Windows, без админа, порт закрыт для LAN) работает `pc/monitor-pc.py`: только stdlib, слушает
+`127.0.0.1:9090`, отдаёт `/api` в формате монитора (CPU, RAM, GPU через `nvidia-smi`, батарея, сеть,
+Wi-Fi, процессы, число `ggml-rpc-server`). Голова читает его через ещё один обратный туннель
+(`ssh ... -R 127.0.0.1:9091:127.0.0.1:9090`), а в `~/llm/nodes.json` головы стоит нода
+`{"host": "127.0.0.1", "port": 9091, "kind": "pc"}`. Для такой ноды кнопки ▶/⏸/👑 скрыты, в таблице
+есть колонка GPU.
+
+CPU на Android 10+: `/proc/stat` закрыт, поэтому загрузка ядер считается по `cpuidle/state*/time`
+(время простоя ядра из sysfs). Сеть на голове MIUI: `/proc/net/dev` и `/sys/class/net` закрыты; остаётся
+`ip -s link` (`pkg install iproute2`).
 
 ## Подключение ноды
 
