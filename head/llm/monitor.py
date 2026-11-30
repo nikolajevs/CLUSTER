@@ -424,7 +424,7 @@ def temps():
     out = []
     base = '/sys/class/thermal'
     try: zones = sorted(os.listdir(base))
-    except Exception: return out
+    except Exception: zones = []      # MIUI: /sys/class/thermal closed -> battery fallback below
     for z in zones:
         if not z.startswith('thermal_zone'): continue
         t = read(f'{base}/{z}/temp'); ty = read(f'{base}/{z}/type')
