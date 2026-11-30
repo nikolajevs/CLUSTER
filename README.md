@@ -1,198 +1,318 @@
-# CLUSTER — LLM-кластер из телефонов на llama.cpp
+# CLUSTER — LLM-кластер «телефон + ПК» на llama.cpp
 
-Распределённый инференс llama.cpp (RPC-бэкенд) на телефонах в одной Wi-Fi сети. Голова держит
-модель и llama-server, воркеры отдают свою память через `ggml-rpc-server`. Смысл кластера —
-модели, не влезающие в один телефон (7B+).
+Распределённый инференс llama.cpp через RPC-бэкенд. Голова — телефон Redmi Note 8 Pro: на нём работают
+llama-server (чат и OpenAI-совместимый API) и dashboard. Веса модели и вычисления лежат на ПК с Windows:
+два `ggml-rpc-server` (CUDA на RTX 3050 и CPU). Телефон и ПК связаны по USB (adb reverse), а Wi-Fi
+(ssh-туннели) служит запасным каналом. Всё поднимается само после перезагрузки обоих устройств.
 
 ## Текущий статус (30.11.2026)
 
-| Нода | Устройство | Состояние | Адрес | Роли |
-|---|---|---|---|---|
-| **head** | Redmi Note 8 Pro (Helio G90T) | **Возвращён на стоковый MIUI** после неудачной прошивки TWRP ([docs/RECOVERY.md](docs/RECOVERY.md)). Ubuntu Touch и вся настройка головы утрачены, нужно поднимать заново | 192.168.8.123 (был) | llama-server :8080, монитор/кластерный UI :9090 |
-| **worker** | Redmi Note 13 (23124RA7EO, SD685) | Работает в Termux, `ggml-rpc-server -t 4` на CPU | 192.168.8.124 | ggml-rpc-server **:50100**, монитор :9090, ssh :8022 |
+| Узел | Устройство | Что работает | Адрес |
+|---|---|---|---|
+| **голова** | Redmi Note 8 Pro (Helio G90T, 6 ГБ, из них ~5.5 ГБ видно системе), **стоковый MIUI 12.5 (Android 11) + Termux** | llama-server, `monitor.py` (dashboard), sshd | **192.168.8.132**: чат **:8080**, dashboard **:9090**, ssh :8022 |
+| **воркер** | ПК Windows: i5-13420H, 16 ГБ, **RTX 3050 4 ГБ** | `ggml-rpc-server` CUDA и CPU, агент `monitor-pc.py` | только 127.0.0.1, к телефону ведут каналы, которые открывает сам ПК |
 
-- Модель: Qwen2.5-3B-Instruct Q4_K_M (`qwen3b.gguf`, 1.93 ГБ).
-- Последний рабочий замер кластера (голова на Ubuntu Touch): одна голова ~6 т/с, голова + воркер по
-  RPC ~2.2 т/с (Wi-Fi round-trip на каждый токен), загрузка весов на воркер ~107 с.
-- GPU — тупик на обоих телефонах, воркер на CPU (итоги ниже и в [docs/GPU.md](docs/GPU.md)).
-- Следующий шаг: решить, чем будет голова на MIUI (Termux, как воркер), и переподнять llama-server.
+- **Модель:** Qwen2.5-7B-Instruct Q4_K_M (`qwen7b.gguf`, 4.68 ГБ, 28 слоёв), на телефоне лежит в
+  `/data/local/tmp/llm/qwen7b.gguf`.
+- **Режим:** `-ngl 99 -ts 13,7`: все слои на ПК, 13 частей на CUDA и 7 на CPU (в 4 ГБ видеопамяти 7B целиком не
+  помещается). Контекст **32k** (`-c 32768`), KV-кэш **q8_0**, flash attention, один слот (`-np 1`), `-t 2` на телефоне.
+- **Скорость генерации:** ~7.5 т/с по USB и ~5.5 т/с по Wi-Fi.
+- **Redmi Note 13 из кластера убран** (по решению владельца, это теперь обычный телефон). По Wi-Fi он только тормозил
+  7B (замеры ниже).
+- **Модель 7B на одном телефоне не помещается.** С 32k-контекстом нужно ~5.7 ГБ (4.7 ГБ весов, KV-кэш и буферы), а
+  свободно на голове ~3.4 ГБ. Пресет «📱 один» годится только для модели поменьше (Qwen2.5-3B Q4_K_M, 1.9 ГБ,
+  ~6 т/с); dashboard помечает его ⚠ и предупреждает перед применением.
+- **GPU телефона (Mali-G76) не используется:** Vulkan там только 1.1, OpenCL-бэкенд llama.cpp Mali не принимает
+  ([docs/GPU.md](docs/GPU.md)).
+- После неудачной прошивки TWRP голова восстановлена на стоковый MIUI, IMEI возвращён
+  ([docs/RECOVERY.md](docs/RECOVERY.md)). Прежняя голова на Ubuntu Touch описана в архиве
+  ([docs/UBUNTU-TOUCH.md](docs/UBUNTU-TOUCH.md)).
+
+### Схема
+
+```
+  браузер в той же Wi-Fi ──►  http://192.168.8.132:8080   чат / OpenAI API (/v1/chat/completions)
+                              http://192.168.8.132:9090   dashboard и управление ролями
+
+ ┌──────────────── Redmi Note 8 Pro · MIUI + Termux ─────────────────┐
+ │ llama-server :8080   -ngl 99 -ts 13,7 --rpc <CUDA>,<CPU>          │
+ │ monitor.py   :9090   sshd :8022 (Wi-Fi-туннели входят сюда)       │
+ └───────┬──────────────────────────────────────┬────────────────────┘
+         │ USB, adb reverse (основной)          │ Wi-Fi, ssh -R (запасной)
+         │  50120 → CUDA, 50121 → CPU,          │  50111 → CUDA, 50110 → CPU,
+         │  9092 → агент ПК                     │  9091 → агент ПК
+ ┌───────┴──────────────────────────────────────┴────────────────────┐
+ │ ПК Windows · i5-13420H · RTX 3050 4 ГБ                            │
+ │ ggml-rpc-server CUDA 127.0.0.1:50111 (-c: кэш весов на диске)     │
+ │ ggml-rpc-server CPU  127.0.0.1:50110 (-t 8, -c)                   │
+ │ monitor-pc.py        127.0.0.1:9090  (агент для dashboard)        │
+ └───────────────────────────────────────────────────────────────────┘
+```
+
+ПК не принимает входящие соединения из LAN: сетевой профиль «Общедоступная», прав администратора нет. Поэтому
+все каналы открывает сам ПК: `adb reverse` по кабелю или `ssh -R` на sshd телефона.
+
+### Замеры на 7B (Qwen2.5-7B Q4_K_M, т/с)
+
+| Конфигурация | pp | tg |
+|---|---|---|
+| голова + Note 13 по Wi-Fi (`-ngl 10`) | 4.8 | 1.79 |
+| голова + Note 13 + CPU ПК (1:3) | 8.2 | 2.67 |
+| голова + CPU ПК | 36.5 | 6.1 |
+| голова + ПК CUDA:CPU 13:7, Wi-Fi | 69 | 6.15 |
+| то же по USB, контекст 2k | — | 8.7 |
+| **рабочий режим: USB, 32k, KV q8_0** | — | **~7.5** |
+| то же по Wi-Fi | — | ~5.5 |
+
+Note 13 (SD685) медленный сам по себе, его Wi-Fi давал пинг 110–217 мс, а под нагрузкой он грелся до ~80 °C.
+RPC делит память между узлами, но не ускоряет: на каждый токен уходит сетевой круг по всем воркерам.
 
 ## Структура репозитория
 
 ```
 CLUSTER/
 ├── head/
-│   ├── llm/          — monitor.py, join.sh, qr.js, nodes.json, служебные скрипты головы
-│   ├── systemd/      — юниты systemd, sudoers для монитора, конфиг journald (для Linux-головы)
-│   └── termux-boot/  — автозапуск головы в Termux (redmi-head.sh)
-├── pc/              — monitor-pc.py (агент монитора + управление ролями ПК), cluster-pc.ps1, cluster-pc-loop.cmd
-├── worker/
-│   ├── llm/          — start-worker.sh, head.url
-│   └── termux-boot/  — автозапуск Termux:Boot (redmi-cluster.sh)
-├── logs/             — снимки логов на момент экспорта (head: bench/server, worker: rpc/monitor/build-vk)
-├── experiments/      — все одноразовые скрипты экспериментов (gpu-*, cl-*, build-*, dbg-*), ~120 шт.
-└── docs/             — GPU.md, RECOVERY.md, UBUNTU-TOUCH.md (архив настройки головы), openstore-apps.txt
+│   ├── llm/          — monitor.py (dashboard), start-head.sh, ensure-head.sh, join.sh, qr.js, nodes.json; архивные скрипты
+│   ├── termux-boot/  — redmi-head.sh: автозапуск головы (Termux:Boot)
+│   └── systemd/      — архив: юниты головы на Ubuntu Touch
+├── pc/               — monitor-pc.py, cluster-pc.ps1, cluster-pc-loop.cmd, install-autostart.ps1
+├── worker/           — архив: снимок файлов телефона-воркера (Note 13); новому воркеру их создаёт join.sh
+├── tests/            — check_page.py: синтаксис Python и JS dashboard (запускается в CI)
+├── logs/             — архив: логи времён Ubuntu Touch и Note 13
+├── experiments/      — архив: ~120 одноразовых скриптов исследования GPU (gpu-*, cl-*, build-*, dbg-*)
+└── docs/             — GPU.md, RECOVERY.md, UBUNTU-TOUCH.md (архив), candidate-phones.md, openstore-apps.txt (архив)
 ```
 
 ### head/llm
 
 | Файл | Назначение |
 |---|---|
-| `monitor.py` | Монитор + кластерный UI :9090: графики, батарея, термозоны, LLM-статистика, таблица нод, автоподключение (`/join.sh`, `/j`, `/head.pub`), API `/join`, `/leave`, `/install`, `/node-action` (stop/start/promote/remove). Один код для головы и воркера (роль по файлу `~/llm/HEAD`) |
-| `start-head.sh` | Голова в Termux (MIUI): запускает llama-server с аргументами из `~/llm/server.args` (pid в `server.pid`) и монитор; `start-head.sh server` — перезапуск только llama-server |
-| `join.sh` | Установщик ноды: python/openssh, monitor.py, llama.cpp, ключ головы, rpc-server :50100 и монитор, автозапуск, регистрация. Идемпотентен |
-| `qr.js` | Локальная генерация QR-кода с командой подключения (qrcode-generator, MIT) |
-| `nodes.json` | Список нод; монитор перечитывает каждые 5 с |
-| `rpc-on.sh` | (Linux-голова) Добавляет `--rpc 192.168.8.124:50100` в llama-server.service (нужен `SUDO_PASS`) |
-| `sudoers.sh` | Восстанавливает `/etc/sudoers.d/cluster-monitor` после OTA (нужен `SUDO_PASS`) |
-| `restart-mon.sh`, `set-headurl.sh` | Обновить монитор / адрес головы на воркере |
-| `check-dist.sh`, `load-check.sh`, `worker-mem.sh`, `sudo-check.sh` | Диагностика: распределение весов, нагрузка, память воркера, ssh/sudo |
+| `monitor.py` | Dashboard :9090 и всё управление кластером: роли, выбор канала USB/Wi-Fi, сторож, прогресс смены ролей, подключение нод. Один файл для головы и для телефона-воркера (голову определяет маркер `~/llm/HEAD`) |
+| `start-head.sh` | Запускает llama-server в цикле перезапуска с аргументами из `~/llm/server.args`, перед каждым стартом выбирает канал USB/Wi-Fi; затем запускает монитор. `start-head.sh server` перезапускает только llama-server |
+| `ensure-head.sh` | Поднимает то, что не работает (sshd, монитор, цикл llama-server), работающее не трогает. Вызывается из `~/.bashrc` |
+| `join.sh` | Установщик телефона-воркера (раздаётся монитором по `/join.sh`) |
+| `qr.js` | Локальная генерация QR-кода с командой подключения |
+| `nodes.json` | Список нод для dashboard; сейчас в нём один ПК (`127.0.0.1:9091`, `"kind": "pc"`) |
+| `rpc-on.sh`, `sudoers.sh`, `sudo-check.sh`, `check-dist.sh`, `load-check.sh`, `worker-mem.sh`, `restart-mon.sh`, `set-headurl.sh` | Архив: одноразовые скрипты времён Ubuntu Touch (systemd, sudo, journalctl) и воркера Note 13 (адрес 192.168.8.124 зашит) |
 
-### worker
+### pc
 
 | Файл | Назначение |
 |---|---|
-| `llm/start-worker.sh` | Запуск ggml-rpc-server :50100 (`-t 4`) и монитора :9090 (pid-файлы, LD_LIBRARY_PATH) |
-| `llm/head.url` | Адрес головы для кнопки «⬅ Кластер» |
-| `termux-boot/redmi-cluster.sh` | Termux:Boot: wake-lock → sshd → start-worker.sh |
+| `cluster-pc.ps1` | Запускает все роли ПК скрытыми окнами; `-Stop` останавливает всё (rpc-server, туннели, агент, llama-server) |
+| `cluster-pc-loop.cmd` | Цикл одной роли: запустить, после выхода подождать 10 с и запустить снова. Здесь же адрес головы (`HEAD`) и adb-серийник телефона (`PHONE`) |
+| `monitor-pc.py` | Агент ПК (только stdlib) на 127.0.0.1:9090: CPU, RAM, GPU (`nvidia-smi`), сеть, состояние каналов, кэш rpc-server; `POST /roles` включает и выключает роли по команде с dashboard |
+| `install-autostart.ps1` | Создаёт ярлык «Cluster PC» в автозагрузке Windows, который запускает `cluster-pc.ps1` |
 
-`monitor.py` на воркере идентичен голове (раздаётся при подключении), поэтому в репозитории один экземпляр.
+## Голова: Termux на стоковом MIUI
 
-## Голова в Termux (стоковый MIUI)
+### Установка с нуля
 
-Монитор сам определяет режим головы: если есть `/etc/systemd/system/llama-server.service` и
-`systemctl` — управляет через systemd (как раньше на Ubuntu Touch), иначе — Termux-режим:
+1. Установить **Termux**, **Termux:Boot** и **Termux:API** из одного источника (все из F-Droid или все с GitHub,
+   иначе не совпадут подписи). Termux:Boot один раз открыть, чтобы он начал срабатывать при загрузке. Если
+   Play Protect блокирует APK, нужно нажать «Подробнее → Всё равно установить», а не «ОК».
+2. В Termux:
 
-- llama-server запускается в цикле перезапуска (каждые 10 с): если голова загрузилась раньше ПК/воркеров и
-  `--rpc` ещё недоступен, сервер сам поднимется, когда они появятся; лог в `~/llm/server.log`;
-- аргументы llama-server лежат в `~/llm/server.args` (одна строка, `$HOME` раскрывается). Модель, `-t`,
-  `-c`, `-ngl` правятся там руками; кнопки монитора меняют только список `--rpc`;
-- ▶/⏸ у воркера в UI: запуск/остановка его rpc-server + добавление/удаление его адреса из `--rpc` и
-  перезапуск llama-server на голове через `start-head.sh server`; 👑 работает так же через `start-head.sh`.
+   ```sh
+   pkg install -y python openssh iproute2 termux-api
+   mkdir -p ~/llm ~/.termux/boot ~/.ssh
+   # llama.cpp b12845, сборка android-arm64 → ~/llm/llama-b12845/
+   # из репозитория: head/llm/{monitor.py,start-head.sh,ensure-head.sh,join.sh,qr.js,nodes.json} → ~/llm/
+   cp redmi-head.sh ~/.termux/boot/ && chmod +x ~/.termux/boot/redmi-head.sh     # head/termux-boot/
+   echo '[ -f ~/llm/ensure-head.sh ] && (sh ~/llm/ensure-head.sh >/dev/null 2>&1 &)' >> ~/.bashrc
+   cat redmi_key.pub >> ~/.ssh/authorized_keys          # ключ ПК для ssh -R туннелей
+   printf 'ClientAliveInterval 15\nClientAliveCountMax 4\n' >> $PREFIX/etc/ssh/sshd_config
+   ```
 
-Установка (Termux из F-Droid + Termux:Boot):
+   `ClientAliveInterval` нужен, чтобы зависшие сессии туннелей освобождали порты примерно за минуту.
+3. Модель залить с ПК по USB: `adb push qwen7b.gguf /data/local/tmp/llm/`. Termux этот путь читает.
+4. Записать `~/llm/server.args` (одна строка, `$HOME` раскрывается). Текущая рабочая строка:
 
-```sh
-pkg install -y python openssh
-mkdir -p ~/llm ~/.termux/boot
-# llama.cpp b12845 android-arm64 → ~/llm/llama-b12845/, модель → ~/llm/qwen3b.gguf
-# из репозитория: head/llm/{monitor.py,start-head.sh,join.sh,qr.js,nodes.json} → ~/llm/
-#                 head/termux-boot/redmi-head.sh → ~/.termux/boot/ (chmod +x)
-sh ~/llm/start-head.sh      # llama-server :8080 + монитор :9090
-```
+   ```
+   -m /data/local/tmp/llm/qwen7b.gguf --host 0.0.0.0 --port 8080 -t 2 -c 32768 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -np 1 -ts 13,7 --rpc 127.0.0.1:50111,127.0.0.1:50110 --metrics
+   ```
 
-## ПК в мониторе
+   В `--rpc` пишутся Wi-Fi-порты, а USB-порты `start-head.sh` подставляет сам. Дальше параметры удобнее менять
+   из панели ролей на dashboard. Модель (`-m`) в панели не меняется, только здесь.
+5. Включить на телефоне отладку по USB и один раз разрешить её для ПК.
+6. Запустить: `sh ~/llm/start-head.sh`. Если IP телефона изменится, его нужно поправить в `HEAD` в
+   `cluster-pc-loop.cmd` на ПК.
 
-На ПК (Windows, без админа, порт закрыт для LAN) работает `pc/monitor-pc.py`: только stdlib, слушает
-`127.0.0.1:9090`, отдаёт `/api` в формате монитора (CPU, RAM, GPU через `nvidia-smi`, батарея, сеть,
-Wi-Fi, процессы, число `ggml-rpc-server`). Голова читает его через ещё один обратный туннель
-(`ssh ... -R 127.0.0.1:9091:127.0.0.1:9090`), а в `~/llm/nodes.json` головы стоит нода
-`{"host": "127.0.0.1", "port": 9091, "kind": "pc"}`. Для такой ноды кнопки ▶/⏸/👑 скрыты, в таблице
-есть колонка GPU.
+### Состояние в `~/llm`
 
-CPU на Android 10+: `/proc/stat` закрыт, поэтому загрузка ядер считается по `cpuidle/state*/time`
-(время простоя ядра из sysfs). Сеть на голове MIUI: `/proc/net/dev` и `/sys/class/net` закрыты; остаётся
-`ip -s link` (`pkg install iproute2`).
+| Файл | Что это |
+|---|---|
+| `server.args` | Аргументы llama-server; источник правды для панели ролей |
+| `server.pid`, `server.log` | Цикл перезапуска llama-server и его лог (`== start: …` перед каждым запуском) |
+| `monitor.pid`, `monitor.log` | Монитор |
+| `cluster.json` | Последняя применённая конфигурация ролей |
+| `cluster.good.json` | Последняя конфигурация, которая загрузилась и ответила; к ней ведёт кнопка отката |
+| `rpc.link` | `auto` \| `usb` \| `wifi`: режим канала к ПК |
+| `rpc.active` | Что выбрал `start-head.sh` при последнем старте: канал, адреса, время, причина (`auto:usb`, `auto:cold`, `auto:usb-down`) |
+| `rpc.warm` | Ключ модели (модель, -ngl, -ts, набор воркеров), которую rpc-server ПК уже держат в кэше `-c` |
+| `llm.off` | Есть, пока голова — ПК: `start-head.sh` не поднимает llama-server на телефоне |
+| `HEAD` | Маркер роли головы |
+| `nodes.json` | Ноды для dashboard |
 
-## Роли кластера (кто голова, кто воркер)
+## ПК: воркер на Windows
 
-В dashboard головы есть панель «🎛 Роли кластера»: голова (где работает llama-server) — телефон или ПК,
-воркеры — CUDA/CPU rpc-server на ПК или rpc-server на телефоне (:50100), плюс `-ngl`, `-ts`, `-c`, `-t`
-и готовые пресеты. «Применить» сохраняет `~/llm/cluster.json` и перестраивает кластер:
+### Папка ПК
 
-- **голова — телефон**: `server.args` собирается заново, ПК включает/выключает роли `rpc-cuda`/`rpc-cpu`;
-- **голова — ПК**: на телефоне создаётся `~/llm/llm.off` (start-head.sh не поднимает llama-server),
-  ПК запускает `llama-win-cuda\llama-server.exe` с аргументами из `llm.args` (роль `llm`), телефон по
-  желанию даёт rpc-server :50100, а монитор телефона пробрасывает `:8080` → туннель `127.0.0.1:8081` на
-  ПК — адрес чата не меняется.
+Всё лежит в одной папке (у владельца `C:\Users\igors\Desktop\redmi`):
 
-ПК управляется через туннель монитора (`POST /roles` у `monitor-pc.py`): роли в `cluster-pc-loop.cmd`
-пропускаются, пока есть `roles\<роль>.off`, а llama-server запускается только при `roles\llm.on`.
-Скрипты ПК лежат в `pc/` (`cluster-pc.ps1`, `cluster-pc-loop.cmd`).
+| Что | Откуда |
+|---|---|
+| `cluster-pc.ps1`, `cluster-pc-loop.cmd`, `monitor-pc.py`, `install-autostart.ps1` | `pc/` из репозитория |
+| `llama-win\` | llama.cpp b12845, сборка Windows CPU x64 |
+| `llama-win-cuda\` | llama.cpp b12845, сборка Windows CUDA 12 (с `cudart`/`cublas` DLL) |
+| `llm-dl\qwen7b.gguf` | Модель; нужна, только когда голова — ПК |
+| `platform-tools\` | adb |
+| `redmi_key` | ssh-ключ для туннелей; `.pub` лежит в `~/.ssh/authorized_keys` в Termux |
+| Python | путь `C:\Python314\python.exe` прописан в роли `mon` |
 
-Сторож: раз в 2 мин, когда llama-server свободен, монитор головы просит у него 1 токен; два отказа подряд
-(например, умер RPC-туннель, а `/health` всё ещё 200) → перезапуск llama-server. На Termux-голове в
-`$PREFIX/etc/ssh/sshd_config` стоит `ClientAliveInterval 15` и `ClientAliveCountMax 4`, чтобы зависшие
-туннельные сессии освобождали порты примерно за минуту.
+### Роли
+
+`cluster-pc.ps1` запускает каждую роль отдельным циклом `cluster-pc-loop.cmd <роль>`. Если процесс роли
+завершился, через 10 с цикл запускает его снова. Логи пишутся в `cluster-logs\<роль>.log`.
+
+| Роль | Что делает |
+|---|---|
+| `rpc-cuda` | `llama-win-cuda\ggml-rpc-server.exe -H 127.0.0.1 -p 50111 -c` |
+| `rpc-cpu` | `llama-win\ggml-rpc-server.exe -H 127.0.0.1 -p 50110 -t 8 -c` |
+| `usb` | Раз в 10 с проверяет телефон в adb и восстанавливает `adb reverse` 50120→50111, 50121→50110, 9092→9090. Раз в ~60 с открывает Termux, если он не запущен |
+| `tun-cuda`, `tun-cpu`, `tun-mon` | `ssh -R` на телефон (:8022): 50111, 50110 и 9091→9090 |
+| `mon` | `monitor-pc.py` |
+| `llm`, `tun-llm` | Только когда голова — ПК: `llama-win-cuda\llama-server.exe` с аргументами из `llm.args` и туннель 8081→8080 |
+
+Роль ставится на паузу файлом `roles\<роль>.off`, а `llm` работает только при `roles\llm.on`. Эти файлы пишет
+агент по команде с dashboard, руками их трогать не нужно.
+
+### Автозапуск и управление
+
+- Один раз выполнить `powershell -ExecutionPolicy Bypass -File install-autostart.ps1`: в автозагрузке появится
+  ярлык «Cluster PC», который при входе в Windows скрытно запускает `cluster-pc.ps1`. Чтобы убрать автозапуск,
+  достаточно удалить этот ярлык из `shell:startup`.
+- Вручную: `powershell -ExecutionPolicy Bypass -File cluster-pc.ps1` запускает недостающие роли, с ключом `-Stop`
+  останавливает всё.
+- Процессы, запущенные из сессии Claude Remote Control, умирают при закрытии приложения Claude. Запускать их
+  нужно из своего PowerShell или ярлыком автозагрузки.
+- После замены `cluster-pc-loop.cmd` обязательно `cluster-pc.ps1 -Stop` и запуск заново: cmd дочитывает батник
+  по смещению, и правка под работающими циклами их ломает.
 
 ## Связь голова ↔ ПК: USB и Wi-Fi
 
-Основной канал — USB (adb reverse), запасной — ssh-туннели по Wi-Fi. На qwen7b USB быстрее примерно в 1,5 раза (tg 8.7 против 5.7 т/с, пинг ~8 мс против ~20 мс).
+Основной канал — USB (adb reverse), запасной — ssh-туннели по Wi-Fi. USB быстрее примерно в 1.4 раза
+(пинг ~8 мс против ~20 мс).
 
-| что | USB (роль `usb`, adb reverse) | Wi-Fi (роли `tun-*`, ssh -R) |
+| Что | USB (роль `usb`, adb reverse) | Wi-Fi (роли `tun-*`, ssh -R) |
 |---|---|---|
 | rpc-server CUDA | 127.0.0.1:50120 | 127.0.0.1:50111 |
 | rpc-server CPU | 127.0.0.1:50121 | 127.0.0.1:50110 |
 | агент ПК (monitor-pc.py) | 127.0.0.1:9092 | 127.0.0.1:9091 |
 
-- В `~/llm/server.args` пишутся Wi-Fi-порты. Перед каждым (пере)запуском llama-server `start-head.sh` выбирает канал и пишет выбор в `~/llm/rpc.active`. В режиме `auto` USB берётся, только если:
-  1. агент ПК отвечает на `/ping` через :9092 (простой TCP-коннект к :50120 не годится: после обрыва adb на телефоне остаётся висячий listener adbd);
-  2. кэш весов на ПК тёплый (`~/llm/rpc.warm` совпадает с моделью, -ngl, -ts и набором воркеров). Холодная загрузка гонит гигабайты весов и уже трижды роняла adb посреди заливки, поэтому она всегда идёт по Wi-Fi.
-- `~/llm/rpc.warm` пишет монитор, когда модель полностью загрузилась; стирает, если агент ПК видит пустой кэш rpc-server (`%LOCALAPPDATA%\llama.cpp\rpc`).
-- Монитор каждые 5 с пингует агент ПК через оба канала. Если llama-server работает по USB, USB пропал на 15 с, а Wi-Fi жив — llama-server сразу перезапускается и уходит на Wi-Fi. Обратно на USB монитор переходит сам: модель загружена по Wi-Fi, кэш тёплый, USB стабилен 2 мин, 2 мин нет генерации и с последнего перезапуска прошло 10 мин. Сразу — кнопкой «На USB сейчас» в карточке «Связь с ПК».
-- Роль `usb` на ПК (`cluster-pc-loop.cmd usb`) каждые 10 с проверяет телефон в adb и восстанавливает reverse-порты; `roles\usb.off` её выключает, лог — `cluster-logs\usb.log`.
-- После замены `cluster-pc-loop.cmd` нужно `cluster-pc.ps1 -Stop` и запуск заново: cmd дочитывает батник по смещению, и правка под работающими циклами их ломает.
+- Перед каждым (пере)запуском llama-server `start-head.sh` выбирает канал и пишет выбор в `~/llm/rpc.active`.
+  В режиме `auto` USB берётся, только если выполнены оба условия:
+  1. агент ПК отвечает на `/ping` через :9092. Простой TCP-коннект к :50120 не годится: после обрыва adb на
+     телефоне остаётся висячий listener adbd;
+  2. кэш весов на ПК тёплый (`~/llm/rpc.warm` совпадает с моделью, -ngl, -ts и набором воркеров). Холодная загрузка
+     гонит гигабайты весов и уже трижды роняла adb посреди заливки, поэтому она всегда идёт по Wi-Fi.
+- `rpc.warm` пишет монитор, когда модель полностью загрузилась, и стирает, если агент ПК видит пустой кэш
+  rpc-server (`%LOCALAPPDATA%\llama.cpp\rpc`).
+- Монитор каждые 5 с пингует агент ПК через оба канала. Если llama-server работает по USB, USB пропал на 15 с,
+  а Wi-Fi жив, llama-server сразу перезапускается и уходит на Wi-Fi.
+- Обратно на USB монитор переходит сам, когда выполнено всё сразу: модель загружена по Wi-Fi, кэш тёплый, USB стабилен
+  2 мин, 2 мин нет генерации (пробы сторожа не считаются) и с последнего перезапуска прошло 10 мин. Сразу перейти
+  можно кнопкой «На USB сейчас» в карточке «🔌 Связь с ПК».
+- Режим канала задаётся в панели ролей («связь с ПК»: авто, только USB, только Wi-Fi) и хранится в `~/llm/rpc.link`.
 
-### Если Termux перезапустился без перезагрузки телефона
+## Dashboard (http://192.168.8.132:9090)
 
-Termux:Boot срабатывает только при загрузке. Поэтому:
-- `head/llm/ensure-head.sh` запускает то, что не работает (sshd, монитор, цикл llama-server), и не трогает работающее. Подключается одной строкой в `~/.bashrc` на телефоне:
-  `[ -f ~/llm/ensure-head.sh ] && (sh ~/llm/ensure-head.sh >/dev/null 2>&1 &)`
-- Роль `usb` на ПК раз в ~60 с проверяет `adb shell pidof com.termux` и, если Termux не запущен, открывает его (`am start`). Новая сессия Termux выполняет `.bashrc`, и голова поднимается сама.
-- Монитор раз в минуту проверяет sshd и запускает его, если он упал (на нём держатся Wi-Fi-туннели).
+- **Шапка и KPI:** состояние LLM (работает, загружается, не работает), скорость генерации и промпта, число
+  сгенерированных токенов и занятых слотов, ноды онлайн, память кластера и VRAM.
+- **Ноды и история:** карточки головы и ПК (CPU, память, температура, GPU ПК), графики по выбранной ноде за 5 мин,
+  15 мин или 1 ч.
+- **🎛 Роли кластера:**
+  - кто голова: 📱 телефон или 💻 ПК (llama-server CUDA). Когда голова — ПК, монитор телефона пробрасывает
+    `:8080` на ПК, и адрес чата не меняется;
+  - воркеры: CUDA и CPU rpc-server ПК, rpc-server телефона (:50100, когда голова — ПК);
+  - параметры: `-ngl`, `-ts`, `-c`, `-t`, KV-кэш (f16, q8_0, q4_0; квантованный V-кэш сам включает `-fa on`),
+    flash attention, `-np` и вычисленный контекст на слот. Кнопки 2k, 8k, 16k, 32k; выше 8k панель сама ставит
+    q8_0 и `-np 1`;
+  - пресеты: «📱 + 💻 GPU + CPU» (рабочий), «📱 + 💻 GPU», «📱 один» (только для 3B), «💻 один (CUDA)», «💻 + 📱»;
+  - блок «Будет запущено» показывает итоговую командную строку. «Применить» сохраняет `~/llm/cluster.json` и
+    перестраивает кластер;
+  - оценка памяти: монитор читает форму модели из заголовка GGUF и для текущих настроек считает, сколько нужно
+    каждому устройству (доля весов по -ngl/-ts, KV-кэш, буферы). Под превью полоски по телефону, VRAM и RAM ПК,
+    красная плашка «Не влезет…» или жёлтая «впритык». Невлезающие пресеты помечены ⚠, а «Применить» для такой
+    конфигурации просит отдельного подтверждения. Рабочая конфигурация даёт на GPU ~3.7 из 3.9 ГБ, то есть впритык;
+  - в заголовке панели — статус сторожа.
+- **Баннер смены ролей:** все шаги до момента, когда модель реально ответила: ПК, остановка, запуск (канал USB или
+  Wi-Fi и причина выбора), загрузка с последней строкой `server.log`, проверочный запрос. Баннер переживает
+  перезагрузку страницы, виден на всех устройствах и показывает итог ещё 2 мин. «↻ Перезапуск» в карточке LLM
+  показывает такие же шаги. Если llama-server при загрузке упал дважды или :8080 молчит 2 мин, шаг сразу
+  завершается ошибкой (обычно это нехватка памяти), цикл llama-server на телефоне останавливается, а баннер
+  предлагает «↩ Вернуть рабочую конфигурацию» из `cluster.good.json`.
+- **🔌 Связь с ПК:** оба канала, пинг сейчас и медиана за минуту, график за 10 мин, по какому каналу и почему
+  запущен llama-server, состояние кэша весов, `adb reverse` и туннели со стороны ПК, кнопка «На USB сейчас».
+- **🤖 LLM-сервер, 📋 Процессы, 💾 Система** — для выбранной ноды.
+- **＋ Устройство** — подключение телефона-воркера (см. ниже), 🌓 — тема.
 
-## Подключение ноды
+## Автозапуск и самовосстановление
 
-На телефоне в той же Wi-Fi сети, что и голова:
+| Что случилось | Что срабатывает |
+|---|---|
+| Перезагрузка телефона | Termux:Boot → `redmi-head.sh`: wake-lock, sshd, `start-head.sh` |
+| Termux убит без перезагрузки (MIUI) | Роль `usb` на ПК открывает Termux через adb, `~/.bashrc` запускает `ensure-head.sh` |
+| llama-server упал или стартовал раньше ПК | Цикл в `start-head.sh` перезапускает его каждые 10 с |
+| Новая конфигурация не загружается (нехватка памяти) | Смена ролей останавливает цикл после двух падений и предлагает откат к `cluster.good.json` |
+| llama-server завис (`/health` 200, но не отвечает) | Сторож раз в 2 мин просит 1 токен; после двух отказов подряд перезапускает llama-server (не чаще раза в 10 мин) |
+| Пропал USB | Через 15 с перезапуск на Wi-Fi; обратно на USB сам (условия выше) |
+| Упал sshd на телефоне | Монитор раз в минуту проверяет и запускает его |
+| Перезагрузка ПК | Ярлык «Cluster PC» в автозагрузке → `cluster-pc.ps1` |
+| Упал процесс роли на ПК | Её цикл запускает процесс снова через 10 с |
+
+## Подключение телефона-воркера
+
+На телефоне в той же Wi-Fi сети (Termux из F-Droid):
 
 ```sh
-# Android (Termux из F-Droid)
-pkg install -y curl && curl -s http://<HEAD>:9090/join.sh | sh
-# Linux-телефон (Ubuntu Touch / Droidian / postmarketOS)
-wget -qO- http://<HEAD>:9090/join.sh | sh
+pkg install -y curl && curl -s http://192.168.8.132:9090/join.sh | sh
 ```
 
-Либо кнопка «➕ Устройство» в UI головы: по ssh-паролю или QR-кодом. На голове
-`llama-server ... --rpc ip1:50100,ip2:50100`. Откат на одну ноду: убрать `--rpc`, перезапустить llama-server.
+Либо кнопка «＋ Устройство» на dashboard: по ssh-паролю или QR-кодом. `join.sh` ставит python, openssh,
+llama.cpp b12845 android-arm64, rpc-server на :50100, монитор и автозапуск Termux:Boot, затем регистрирует
+ноду. Кнопки ▶/⏸ у ноды добавляют её адрес в `--rpc` головы или убирают его оттуда.
+
+Телефон-воркер по Wi-Fi пока только замедлял 7B (замеры выше). Список телефонов с ≥ 6 ГБ RAM для покупки —
+[docs/candidate-phones.md](docs/candidate-phones.md).
 
 ## Важные грабли
 
-- **RPC-порт 50100, не 50052**: HyperOS/MIUI блокирует bind на 50052–50053 (EPERM, проверено strace).
-- Бинарник RPC в новых релизах называется `ggml-rpc-server` (не `rpc-server`); запускать с `LD_LIBRARY_PATH=.`.
-- Перезапуск rpc-server на воркере рвёт связь → обязательно перезапустить llama-server на голове (~107 с).
-- RPC-статус проверять по pid-файлу, не TCP-пробой: rpc-server однопоточный с backlog=1.
-- MIUI/Android 11 в Termux закрывает `/proc/stat`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev`,
-  `/sys/class/thermal`. Монитор берёт uptime и load из `sysinfo()`, вместо загрузки CPU показывает частоты ядер,
-  сеть из `/sys/class/net/*/statistics` (или `ip -s link`, `pkg install iproute2`). Батарея, её температура и
-  сигнал Wi-Fi только через **Termux:API**: приложение из того же источника, что и Termux (GitHub-сборка к
-  GitHub-сборке, иначе не совпадут подписи) + `pkg install termux-api`.
-- Termux: `/proc/stat` закрыт SELinux → CPU из toybox `top -b -n1`; батарея через `termux-battery-status`;
-  рабочий strace только `$PREFIX/bin/strace`; sshd принимает любой логин.
-- `pkill -f llama-server` убивает собственный ssh-shell — используй `pkill -x` или systemctl.
-- Оптимум потоков: голова G90T `-t 2` (два A76), воркер SD685 `-t 4`.
+- **RPC-порт телефона 50100, не 50052:** MIUI/HyperOS не даёт занять 50052–50053 (EPERM, проверено strace).
+- Бинарник называется `ggml-rpc-server` (не `rpc-server`), запускать с `LD_LIBRARY_PATH` на папку llama.cpp.
+- Перезапуск rpc-server рвёт связь, после него нужно перезапустить llama-server. На голове это делают цикл и сторож.
+- rpc-server однопоточный (backlog 1): его состояние проверяется по pid-файлу или пингу агента ПК, а не TCP-пробой.
+- Android 11 в Termux закрывает `/proc/stat`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev` и
+  `/sys/class/thermal`. Монитор берёт uptime и load из `sysinfo()`, CPU из `cpuidle`, сеть из
+  `ip -s link` (`pkg install iproute2`). Батарея, её температура и сигнал Wi-Fi доступны только через
+  Termux:API (`pkg install termux-api`).
+- `pkill -f llama-server` убивает собственный shell, нужно `pkill -x`.
+- На голове оптимум `-t 2` (два ядра A76); малые A55 только тормозят генерацию.
+- adb по USB падает при долгой заливке гигабайтов весов, поэтому холодная загрузка идёт только по Wi-Fi.
+- Wi-Fi на телефонах без root нельзя вывести из энергосбережения, пинг скачет от 55 до 220 мс.
 
-## Что НЕ вошло в репозиторий
+## Что не вошло в репозиторий
 
-- **Бинарники llama.cpp b12845** — [release b12845](https://github.com/ggml-org/llama.cpp/releases/tag/b12845):
-  `ubuntu-arm64` для Linux-головы, `android-arm64` для Termux.
-- **Модель** `qwen3b.gguf` — [Qwen/Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF).
-- **SSH-ключи** и **sudo-пароль**. Скрипты, которым нужен sudo, читают его из `SUDO_PASS`.
-- Маркеры `~/llm/HEAD` (роль головы) и `~/llm/disabled` (стоп воркера) создаются автоматически.
+- **Бинарники llama.cpp b12845** ([release b12845](https://github.com/ggml-org/llama.cpp/releases/tag/b12845)):
+  `android-arm64` для головы, Windows CPU x64 и Windows CUDA 12 для ПК.
+- **Модель** Qwen2.5-7B-Instruct Q4_K_M ([Qwen/Qwen2.5-7B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF)),
+  переименована в `qwen7b.gguf`.
+- **SSH-ключи**, adb, Python.
+- Маркеры `~/llm/HEAD`, `~/llm/llm.off`, `roles\*.off` и прочее состояние создаются автоматически.
 
-## GPU — итог: тупик, воркер на CPU
+## Архив
 
-Redmi Note 13 (Adreno 610), Qwen2.5-3B Q4_K_M, т/с:
-
-| Режим | pp64 | tg32 |
-|---|---|---|
-| **CPU t4 (принят)** | **7.49** | **5.07** |
-| CPU t8 | 8.87 | 4.28 |
-| GPU OpenCL generic + clamp + `-fa 0` | 0.39 | 0.25 |
-
-- Adreno 610: Vulkan 1.1 без `VK_KHR_16bit_storage` (llama.cpp требует); OpenCL Adreno-ядра роняют
-  компилятор Qualcomm; generic-ядра работают только с патчем и в ~20× медленнее CPU.
-- Mali-G76 (голова): Vulkan-драйвер не экспортирует ICD; OpenCL работал в LXC Ubuntu Touch, но
-  запуск llama.cpp упёрся в Termux-libc ↔ bionic. На стоковом MIUI путь стоит перепроверить.
-
-Подробности и рецепты — [docs/GPU.md](docs/GPU.md); заметки по прежней Ubuntu Touch-голове —
-[docs/UBUNTU-TOUCH.md](docs/UBUNTU-TOUCH.md).
+- [docs/UBUNTU-TOUCH.md](docs/UBUNTU-TOUCH.md): голова на Ubuntu Touch до 30.11.2026 (systemd, sudo, `head/systemd/`,
+  `rpc-on.sh`, `sudoers.sh`) и как монитор до сих пор умеет работать в таком режиме.
+- [docs/GPU.md](docs/GPU.md): исследование GPU телефонов (Mali-G76, Adreno 610); всё упёрлось в тупик.
+- `logs/`, `experiments/`, `worker/`: снимки времён Ubuntu Touch и Note 13.
