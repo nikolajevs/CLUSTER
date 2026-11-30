@@ -46,7 +46,8 @@ def roles_state():
     try: args = open(os.path.join(R, 'llm.args')).read().strip()
     except Exception: args = ''
     return {'rpc-cpu': not ex('rpc-cpu.off'), 'rpc-cuda': not ex('rpc-cuda.off'), 'llm': ex('llm.on'), 'usb': not ex('usb.off'),
-            'llm_args': args, 'model': MODEL if os.path.exists(MODEL) else None}
+            'llm_args': args, 'model': MODEL if os.path.exists(MODEL) else None,
+            'model_mb': os.path.getsize(MODEL) // 2**20 if os.path.exists(MODEL) else None}
 
 # llama-server flags the head may send, each with the shape of its value (no --log-file etc.)
 ALLOWED = {'-m': r'[A-Za-z]:\\[\w\\.-]+\.gguf', '--host': r'127\.0\.0\.1', '--port': r'8080',
