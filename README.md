@@ -98,6 +98,11 @@ wget -qO- http://<HEAD>:9090/join.sh | sh
 - Бинарник RPC в новых релизах называется `ggml-rpc-server` (не `rpc-server`); запускать с `LD_LIBRARY_PATH=.`.
 - Перезапуск rpc-server на воркере рвёт связь → обязательно перезапустить llama-server на голове (~107 с).
 - RPC-статус проверять по pid-файлу, не TCP-пробой: rpc-server однопоточный с backlog=1.
+- MIUI/Android 11 в Termux закрывает `/proc/stat`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev`,
+  `/sys/class/thermal`. Монитор берёт uptime и load из `sysinfo()`, вместо загрузки CPU показывает частоты ядер,
+  сеть из `/sys/class/net/*/statistics` (или `ip -s link`, `pkg install iproute2`). Батарея, её температура и
+  сигнал Wi-Fi только через **Termux:API**: приложение из того же источника, что и Termux (GitHub-сборка к
+  GitHub-сборке, иначе не совпадут подписи) + `pkg install termux-api`.
 - Termux: `/proc/stat` закрыт SELinux → CPU из toybox `top -b -n1`; батарея через `termux-battery-status`;
   рабочий strace только `$PREFIX/bin/strace`; sshd принимает любой логин.
 - `pkill -f llama-server` убивает собственный ssh-shell — используй `pkill -x` или systemctl.

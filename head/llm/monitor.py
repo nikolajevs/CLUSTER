@@ -329,6 +329,51 @@ def http_text(url, timeout=2):
             return r.read().decode()
     except Exception: return None
 
+# ---------- sysinfo(2): uptime + load without /proc (closed by SELinux on Android 10+) ----------
+import ctypes
+class _SysInfo(ctypes.Structure):
+    _fields_ = [('uptime', ctypes.c_long), ('loads', ctypes.c_ulong * 3),
+                ('totalram', ctypes.c_ulong), ('freeram', ctypes.c_ulong),
+                ('sharedram', ctypes.c_ulong), ('bufferram', ctypes.c_ulong),
+                ('totalswap', ctypes.c_ulong), ('freeswap', ctypes.c_ulong),
+                ('procs', ctypes.c_ushort), ('pad', ctypes.c_ushort),
+                ('totalhigh', ctypes.c_ulong), ('freehigh', ctypes.c_ulong),
+                ('mem_unit', ctypes.c_uint), ('_f', ctypes.c_char * 8)]
+def sysinfo():
+    try:
+        si = _SysInfo()
+        if ctypes.CDLL(None, use_errno=True).sysinfo(ctypes.byref(si)) == 0:
+            return {'uptime': si.uptime, 'load': [f'{x / 65536:.2f}' for x in si.loads]}
+    except Exception: pass
+    return None
+
+def uptime_h():
+    up = read('/proc/uptime')
+    if up: return round(float(up.split()[0]) / 3600, 1)
+    try: return round(time.clock_gettime(time.CLOCK_BOOTTIME) / 3600, 1)
+    except Exception: pass
+    si = sysinfo()
+    return round(si['uptime'] / 3600, 1) if si else None
+
+def loadavg():
+    l = (read('/proc/loadavg') or '').split()[:3]
+    if l: return l
+    si = sysinfo()
+    return si['load'] if si else []
+
+def core_freq_pct():
+    """No /proc/stat: per-core frequency as % of max — a rough activity indicator."""
+    out = []
+    for c in range(16):
+        b = f'/sys/devices/system/cpu/cpu{c}/cpufreq'
+        cur = read(f'{b}/scaling_cur_freq'); mx = read(f'{b}/cpuinfo_max_freq')
+        if cur is None and mx is None:
+            if not os.path.exists(f'/sys/devices/system/cpu/cpu{c}'): break
+            continue
+        try: out.append(round(100 * int(cur) / int(mx), 1))
+        except Exception: out.append(0.0)
+    return out
+
 # ---------- cpu ----------
 def cpu_times():
     out = []
@@ -353,8 +398,8 @@ def cpu_from_top():
             if '%idle' in line and '%cpu' in line:
                 inv = {word: float(num) for num, word in re.findall(r'([\d.]+)%(\w+)', line)}
                 total = inv.get('cpu'); idle = inv.get('idle')
-                if total and idle is not None:
-                    val = round(100 * (1 - idle / total), 1)
+                if total and idle is not None and idle < total:
+                    val = round(100 * (1 - idle / total), 1)   # idle==total: /proc/stat closed
                 break
     except Exception: pass
     _top_cpu.update(val=val, ts=time.time())
@@ -452,7 +497,7 @@ def procs():
         o = subprocess.run(['ps', '-eo', 'pmem,rss,comm', '--sort=-rss'],
                            capture_output=True, text=True, timeout=5).stdout
         if len(o.split('\n')) < 3:   # toybox ps (Android) has -k instead of --sort
-            o = subprocess.run(['ps', '-A', '-o', '%MEM,RSS,NAME', '-k', '-RSS'],
+            o = subprocess.run(['/system/bin/ps', '-A', '-o', '%MEM,RSS,NAME', '-k', '-RSS'],
                                capture_output=True, text=True, timeout=5).stdout
         out = []
         for line in o.split('\n')[1:7]:
@@ -487,6 +532,16 @@ def net_counters():
             tx = read(f'/sys/class/net/{name}/statistics/tx_bytes')
             if rx and tx and rx.isdigit() and tx.isdigit():
                 out[name] = {'rx': int(rx), 'tx': int(tx)}
+    if not out and shutil.which('ip'):   # pkg install iproute2: netlink still works for Termux
+        try:
+            o = subprocess.run(['ip', '-s', 'link', 'show', 'wlan0'], capture_output=True,
+                               text=True, timeout=3).stdout.split('\n')
+            for i, line in enumerate(o):
+                if line.strip().startswith('RX:') and i + 1 < len(o):
+                    rx = int(o[i + 1].split()[0])
+                if line.strip().startswith('TX:') and i + 1 < len(o):
+                    out['wlan0'] = {'rx': rx, 'tx': int(o[i + 1].split()[0])}
+        except Exception: pass
     return out
 
 def wifi_link():
@@ -579,11 +634,11 @@ def sample_loop():
                 dg = gen - prev_gen; ds = gsec - prev_gen_t
                 tg = round(dg / ds, 1) if ds > 0.05 else 0.0
             if gen is not None: prev_gen, prev_gen_t = gen, gsec
-            up = read('/proc/uptime')
             d = {'ts': time.strftime('%H:%M:%S'),
-                 'cpu': cpu_total, 'cores': cores[1:], 'freq': safe(freqs, [None, None]),
-                 'load': (read('/proc/loadavg') or '').split()[:3],
-                 'uptime_h': round(float(up.split()[0]) / 3600, 1) if up else None,
+                 'cpu': cpu_total, 'cores': cores[1:] or safe(core_freq_pct, []),
+                 'cores_kind': 'load' if cores else 'freq',
+                 'freq': safe(freqs, [None, None]),
+                 'load': safe(loadavg, []), 'uptime_h': safe(uptime_h, None),
                  'temps': tp, 'mem': m, 'bat': safe(battery, {}), 'procs': safe(procs, []),
                  'llama': ll, 'rpc': safe(rpc_state, '?'), 'net': net,
                  'wifi_link': safe(wifi_link, None), 'disk': safe(disk, {}),
@@ -761,15 +816,15 @@ const d=await (await fetch('/api')).json();
 const h=d.hist||{};
 $('ts').textContent='обновлено '+d.ts+' · история 1 ч';
 const t=(d.temps||[])[0]||{c:0,zone:''};
-$('tmax').innerHTML=t.c+'<span class="unit"> °C max ('+t.zone+')</span>';
+$('tmax').innerHTML=(d.temps||[]).length?t.c+'<span class="unit"> °C max ('+t.zone+')</span>':'н/д<span class="unit"> · Android закрыл датчики, нужен Termux:API</span>';
 $('tmax').style.color=t.c>60?'#f85149':t.c>45?'#d29922':'#3fb950';
 svg('g_t',h.tmax,'#d29922',80);
 $('temps').innerHTML=(d.temps||[]).slice(1).map(x=>`<tr><td>${x.zone}</td><td>${x.c} °C</td></tr>`).join('');
-$('cpu').innerHTML=(d.cpu==null?'…':d.cpu)+'<span class="unit"> %</span>';
+$('cpu').innerHTML=d.cpu==null?(d.cores_kind==='freq'?'н/д<span class="unit"> · Android закрыл /proc/stat; столбики = частота ядер</span>':'…'):d.cpu+'<span class="unit"> %</span>';
 svg('g_cpu',h.cpu,'#58a6ff',100);
 $('cores').innerHTML=(d.cores||[]).map(v=>`<div><i style="height:${Math.max(v,2)}%"></i></div>`).join('');
 $('freq').textContent='частоты: A55 '+(d.freq?.[0]??'?')+' МГц · A76 '+(d.freq?.[1]??'?')+' МГц';
-$('load').textContent='load: '+(d.load||[]).join(' ')+' (MTK-фикция)';
+$('load').textContent=(d.load||[]).length?'load: '+d.load.join(' ')+' (MTK-фикция)':'';
 const m=d.mem,p=Math.round(100*m.used/m.total);
 $('mem').innerHTML=(m.used/1024).toFixed(1)+'<span class="unit"> / '+(m.total/1024).toFixed(1)+' ГБ ('+p+'%)</span>';
 $('membar').style.width=p+'%';$('membar').className=p>85?'hot':p>65?'warn':'';
