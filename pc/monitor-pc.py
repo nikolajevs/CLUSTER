@@ -45,7 +45,7 @@ def roles_state():
     ex = lambda n: os.path.exists(os.path.join(ROLES, n))
     try: args = open(os.path.join(R, 'llm.args')).read().strip()
     except Exception: args = ''
-    return {'rpc-cpu': not ex('rpc-cpu.off'), 'rpc-cuda': not ex('rpc-cuda.off'), 'llm': ex('llm.on'),
+    return {'rpc-cpu': not ex('rpc-cpu.off'), 'rpc-cuda': not ex('rpc-cuda.off'), 'llm': ex('llm.on'), 'usb': not ex('usb.off'),
             'llm_args': args, 'model': MODEL if os.path.exists(MODEL) else None}
 
 # llama-server flags the head may send, each with the shape of its value (no --log-file etc.)
@@ -87,6 +87,38 @@ def set_roles(d):
             flag('llm.on', False)
             if old['llm']: kill_role('llm'); log.append('llama-server stopped')
     return log
+
+# ---------- head <-> PC links (shown in the head's "Связь" card) ----------
+# USB: the `usb` role keeps adb reverse 50120->50111, 50121->50110, 9092->9090 on the phone.
+# Wi-Fi: ssh -R tunnels of the tun-* roles. The head pings /ping through both for RTT.
+def adb_exe():
+    for p in (os.path.join(R, 'platform-tools', 'adb.exe'), os.path.join(R, '..', 'platform-tools', 'adb.exe'),
+              os.path.join(R, '..', 'redmi', 'platform-tools', 'adb.exe')):
+        if os.path.exists(p): return os.path.abspath(p)
+    return shutil.which('adb')
+
+def links():
+    out = {'usb_role': not os.path.exists(os.path.join(ROLES, 'usb.off'))}
+    adb = adb_exe()
+    if adb:
+        devs = [l.split('\t') for l in run([adb, 'devices'], timeout=8).splitlines()[1:] if '\t' in l]
+        out['adb'] = devs[0][1].strip() if devs else 'нет устройства'
+        if devs and out['adb'] == 'device':
+            rv = run([adb, '-s', devs[0][0], 'reverse', '--list'], timeout=8)
+            out['reverse'] = sorted(set(re.findall(r'tcp:(\d+)\s+tcp:\d+', rv)))
+    else:
+        out['adb'] = 'adb.exe не найден'
+    ps = run(['powershell', '-NoProfile', '-Command',
+              "Get-CimInstance Win32_Process -Filter \"Name='ssh.exe'\" | ForEach-Object { $_.CommandLine }"], timeout=20)
+    out['tunnels'] = sorted(set(re.findall(r'-R\s+127\.0\.0\.1:(\d+):', ps)))
+    return out
+
+LINKS_PC = {}
+def links_loop():                  # own thread: adb + powershell take seconds
+    while True:
+        try: LINKS_PC['v'] = links()
+        except Exception: pass
+        time.sleep(30)
 
 def llm_state():
     try:
@@ -216,7 +248,7 @@ def sample_loop():
             d = {'ts': time.strftime('%H:%M:%S'), 'cpu': cpu, 'cores': [], 'cores_kind': 'load',
                  'freq': [None, None], 'load': [], 'uptime_h': round(k32.GetTickCount64() / 3.6e6, 1),
                  'temps': temps, 'mem': m, 'bat': battery(), 'procs': slow['procs'],
-                 'llama': {'state': llm_state()}, 'roles': roles_state(), 'rpc': 'up' if slow['rpc'] else 'down', 'rpc_count': slow['rpc'],
+                 'llama': {'state': llm_state()}, 'roles': roles_state(), 'links': LINKS_PC.get('v'), 'rpc': 'up' if slow['rpc'] else 'down', 'rpc_count': slow['rpc'],
                  'net': net, 'wifi_link': slow['wifi'], 'wifi': slow['wifi_info'], 'disk': slow['disk'], 'gpu': g, 'enabled': True,
                  'self': {'name': os.environ.get('COMPUTERNAME', 'PC'), 'role': 'worker',
                           'host': '127.0.0.1', 'mode': 'windows'}}
@@ -249,6 +281,12 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.split('?')[0] == '/ping':      # the head times this through USB and Wi-Fi
+            self.send_response(200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'ok')
+            return
         with _lock:
             body = json.dumps({**LAST, 'hist': HIST}).encode()
         self.send_response(200)
@@ -260,4 +298,5 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     threading.Thread(target=sample_loop, daemon=True).start()
+    threading.Thread(target=links_loop, daemon=True).start()
     ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()

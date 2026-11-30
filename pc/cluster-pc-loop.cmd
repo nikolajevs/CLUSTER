@@ -6,6 +6,9 @@ set KEY=%R%redmi_key
 set SSH=%SystemRoot%\System32\OpenSSH\ssh.exe
 set LOG=%R%cluster-logs
 if not exist "%LOG%" mkdir "%LOG%"
+set ADB=%R%platform-tools\adb.exe
+set PHONE=twkbfuaauomfa6cy
+if "%1"=="usb" goto usb
 
 :loop
 rem Role switches written by monitor-pc.py (cluster roles from the head's dashboard):
@@ -28,3 +31,25 @@ echo [%date% %time%] exit %1 rc=%errorlevel%>> "%LOG%\%1.log"
 :wait
 timeout /t 10 /nobreak > nul
 goto loop
+
+rem usb: keep adb reverse ports to the head over USB (head --rpc 127.0.0.1:50120 = CUDA, :50121 = CPU,
+rem 9092 = this PC's monitor agent). The head's start-head.sh uses USB when it is up, else the Wi-Fi tunnels.
+rem Checks every 10 s; logs only when it (re)creates a forward or the phone goes missing.
+:usb
+echo [%date% %time%] start usb>> "%LOG%\usb.log"
+set USBSTATE=
+:usbloop
+if exist "%R%roles\usb.off" goto usbwait
+"%ADB%" -s %PHONE% get-state 2>nul | findstr /x device >nul
+if errorlevel 1 (
+  if not "%USBSTATE%"=="off" echo [%date% %time%] phone not on adb>> "%LOG%\usb.log"
+  set USBSTATE=off
+  goto usbwait
+)
+set USBSTATE=on
+"%ADB%" -s %PHONE% reverse --list 2>nul | findstr /c:"tcp:50120 tcp:50111" >nul || ("%ADB%" -s %PHONE% reverse tcp:50120 tcp:50111 >nul 2>&1 & echo [%date% %time%] reverse 50120-^>50111>> "%LOG%\usb.log")
+"%ADB%" -s %PHONE% reverse --list 2>nul | findstr /c:"tcp:50121 tcp:50110" >nul || ("%ADB%" -s %PHONE% reverse tcp:50121 tcp:50110 >nul 2>&1 & echo [%date% %time%] reverse 50121-^>50110>> "%LOG%\usb.log")
+"%ADB%" -s %PHONE% reverse --list 2>nul | findstr /c:"tcp:9092 tcp:9090" >nul || ("%ADB%" -s %PHONE% reverse tcp:9092 tcp:9090 >nul 2>&1 & echo [%date% %time%] reverse 9092-^>9090>> "%LOG%\usb.log")
+:usbwait
+timeout /t 10 /nobreak > nul
+goto usbloop
