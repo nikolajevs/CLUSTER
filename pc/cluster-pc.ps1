@@ -22,7 +22,7 @@ if ($Stop) {
 $running = Get-ClusterProcs | Where-Object { $_.Name -eq 'cmd.exe' }
 # roles\<role>.off disables a role, roles\llm.on enables llama-server (managed by monitor-pc.py)
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'roles') | Out-Null
-foreach ($role in 'rpc-cpu', 'rpc-cuda', 'tun-cpu', 'tun-cuda', 'mon', 'tun-mon', 'llm', 'tun-llm') {
+foreach ($role in 'rpc-cpu', 'rpc-cuda', 'tun-cpu', 'tun-cuda', 'mon', 'tun-mon', 'llm', 'tun-llm', 'usb') {
     if ($running | Where-Object { $_.CommandLine -match "cluster-pc-loop\.cmd`"? $role\s*$" }) { "$role already running"; continue }
     Start-Process -FilePath $env:ComSpec -ArgumentList '/c', "`"$loop`" $role" -WindowStyle Hidden -WorkingDirectory $root
     "$role started"

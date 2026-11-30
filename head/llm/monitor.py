@@ -278,7 +278,7 @@ def install_worker(host, port, user, password):
             except Exception: pass
 
 def poll_node(n):
-    url = f"http://{n['host']}:{n.get('port', 9090)}/api"
+    url = f"http://{n['host']}:{pc_port(n) if n.get('kind') == 'pc' else n.get('port', 9090)}/api"
     try:
         with urllib.request.urlopen(url, timeout=4) as r:
             d = json.loads(r.read().decode())
@@ -300,7 +300,7 @@ def poll_node(n):
                 'net': (d.get('net') or {}).get('wlan0') or {}, 'wifi_link': d.get('wifi_link'), 'wifi': d.get('wifi'),
                 'swap_used': m.get('swap_used'), 'swap_total': m.get('swap_total'),
                 'disk': d.get('disk') or {}, 'procs': (d.get('procs') or [])[:6],
-                'rpc_count': d.get('rpc_count'), 'roles': d.get('roles'), 'mode': (d.get('self') or {}).get('mode'),
+                'rpc_count': d.get('rpc_count'), 'roles': d.get('roles'), 'links': d.get('links'), 'mode': (d.get('self') or {}).get('mode'),
                 'url': node_url(n)}
     except Exception:
         return {**n, 'online': False, 'url': node_url(n)}
@@ -704,13 +704,15 @@ def server_info():
 CLUSTER_CFG = os.path.expanduser('~/llm/cluster.json')
 LLM_OFF = os.path.expanduser('~/llm/llm.off')         # start-head.sh skips llama-server while it exists
 PHONE_RPC_PORT = 50100                                 # MIUI blocks 50052-50053
-PC_RPC = {'pc_cuda': '127.0.0.1:50111', 'pc_cpu': '127.0.0.1:50110'}
+PC_RPC = {'pc_cuda': '127.0.0.1:50111', 'pc_cpu': '127.0.0.1:50110'}      # Wi-Fi ssh -R (canonical)
+PC_RPC_USB = {'pc_cuda': '127.0.0.1:50120', 'pc_cpu': '127.0.0.1:50121'}  # USB adb reverse
+RPC_LINK = os.path.expanduser('~/llm/rpc.link')       # auto | usb | wifi, read by start-head.sh
 CFG_DEFAULT = {'llm_host': 'phone', 'pc_cuda': True, 'pc_cpu': True, 'phone_rpc': False,
                'ngl': '99', 'ts': '13,7', 'ctx': '2048', 'threads': '2', 'model_phone': None,
-               'kv': 'f16', 'fa': 'auto', 'np': ''}
+               'kv': 'f16', 'fa': 'auto', 'np': '', 'link': 'auto'}
 CFG_NUM = {'ngl': r'\d{1,3}', 'ctx': r'\d{3,6}', 'threads': r'\d{1,2}', 'ts': r'(\d+(\.\d+)?)(,\d+(\.\d+)?){0,7}|',
-           'kv': r'f16|q8_0|q4_0', 'fa': r'on|off|auto', 'np': r'\d{1,2}|'}
-CFG_TEXT = ('ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np')
+           'kv': r'f16|q8_0|q4_0', 'fa': r'on|off|auto', 'np': r'\d{1,2}|', 'link': r'auto|usb|wifi'}
+CFG_TEXT = ('ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np', 'link')
 
 def args_to_cfg(line):
     """llama-server args -> the cfg fields they set (short or long flag forms)."""
@@ -720,7 +722,8 @@ def args_to_cfg(line):
             if m: return m.group(1)
         return None
     eps = rpc_list(line)
-    out = {'pc_cuda': PC_RPC['pc_cuda'] in eps, 'pc_cpu': PC_RPC['pc_cpu'] in eps,
+    has = lambda k: PC_RPC[k] in eps or PC_RPC_USB[k] in eps     # either link means the worker is on
+    out = {'pc_cuda': has('pc_cuda'), 'pc_cpu': has('pc_cpu'),
            'ngl': opt('-ngl', '--n-gpu-layers', '--gpu-layers'), 'ts': opt('-ts', '--tensor-split') or '',
            'ctx': opt('-c', '--ctx-size'), 'threads': opt('-t', '--threads'), 'model_phone': opt('-m', '--model'),
            'kv': opt('-ctk', '--cache-type-k') or 'f16', 'fa': opt('-fa', '--flash-attn') or 'auto',
@@ -737,6 +740,8 @@ def cfg_load():
     if c['llm_host'] == 'phone' and os.path.exists(os.path.expanduser('~/llm/HEAD')):
         c.update(args_to_cfg(head_args_get()))
     if not c.get('model_phone'): c['model_phone'] = '$HOME/llm/qwen3b.gguf'
+    lk = (read(RPC_LINK) or '').strip()
+    if lk in ('auto', 'usb', 'wifi'): c['link'] = lk
     return c
 
 def cfg_check(c):
@@ -752,7 +757,7 @@ def pc_node():
 def pc_call(path, body=None, timeout=30):
     n = pc_node()
     if not n: raise RuntimeError('ПК нет в nodes.json')
-    url = f"http://{n['host']}:{n.get('port', 9091)}{path}"
+    url = f"http://{n['host']}:{pc_port(n)}{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -856,6 +861,7 @@ def apply_config(c, log):
         try: os.unlink(LLM_OFF)
         except Exception: pass
         head_args_set(phone_args(c))
+        with open(RPC_LINK, 'w') as f: f.write((c.get('link') or 'auto') + '\n')
         ok, err = head_server('restart')
         log('телефон: llama-server ' + ('перезапущен — модель загружается' if ok else 'ошибка: ' + err))
         return 0 if ok else 1
@@ -920,6 +926,73 @@ def watchdog_loop():
         except Exception: pass
         time.sleep(120)
 
+# ---------- head <-> PC links: USB (adb reverse) is primary, Wi-Fi (ssh -R) is the fallback ----------
+# The PC agent is reachable through both: 9091 = Wi-Fi tunnel, 9092 = adb reverse. Pinging it gives
+# each link's up/down and round trip without touching the single-client rpc-server ports.
+PC_AGENT = {'usb': 9092, 'wifi': 9091}
+LINK_HIST = 120                                       # 5 s samples -> 10 min
+LINKS = {'usb': {'up': None, 'rtt': None, 'down_n': 0, 'since': None, 'hist': []},
+         'wifi': {'up': None, 'rtt': None, 'down_n': 0, 'since': None, 'hist': []},
+         'active': None, 'event': None, 'failover_at': None}
+
+def ping_agent(port, timeout=3):
+    """Round trip of GET /ping through a tunnel, ms; None if the PC agent did not answer."""
+    t0 = time.time()
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(b'GET /ping HTTP/1.0\r\nHost: pc\r\n\r\n')
+            r = s.recv(64)
+        return round(1000 * (time.time() - t0), 1) if r.startswith(b'HTTP/1.') and b' 200' in r[:13] else None
+    except Exception:
+        return None
+
+def rpc_active():
+    """What start-head.sh chose at the last llama-server start (~/llm/rpc.active)."""
+    t = (read(os.path.expanduser('~/llm/rpc.active')) or '').split()
+    if len(t) < 3: return None
+    try: at = time.strftime('%H:%M:%S', time.localtime(int(t[2])))
+    except Exception: at = None
+    return {'link': t[0], 'eps': [] if t[1] == '-' else t[1].split(','), 'at': at, 'mode': t[3] if len(t) > 3 else 'auto'}
+
+def pc_port(n):
+    """Port of the PC agent: its own (Wi-Fi tunnel) unless only USB answers."""
+    p = n.get('port', 9091)
+    if p == PC_AGENT['wifi'] and LINKS['wifi']['up'] is False and LINKS['usb']['up']: return PC_AGENT['usb']
+    return p
+
+def links_loop():
+    while True:
+        try:
+            now = time.time()
+            for k, port in PC_AGENT.items():
+                L = LINKS[k]; rtt = ping_agent(port); up = rtt is not None
+                if up != L['up']: L['since'] = time.strftime('%H:%M:%S')
+                L.update(up=up, rtt=rtt, down_n=0 if up else L['down_n'] + 1)
+                L['hist'].append(rtt); del L['hist'][:-LINK_HIST]
+            head = os.path.exists(os.path.expanduser('~/llm/HEAD'))
+            c = safe(cfg_load, {}) if head else {}
+            LINKS['active'] = rpc_active() if head and c.get('llm_host') == 'phone' else None
+            a = LINKS['active'] or {}
+            # USB died under a running llama-server while Wi-Fi still reaches the PC: restart now,
+            # start-head.sh then picks the Wi-Fi tunnels (instead of waiting ~4 min for the watchdog)
+            cool = LINKS['failover_at'] and now - LINKS['failover_at'] < 120
+            if (a.get('link') in ('usb', 'mixed') and a.get('mode', 'auto') == 'auto' and LINKS['usb']['down_n'] >= 3
+                    and LINKS['wifi']['up'] and not cool and not os.path.exists(LLM_OFF)):
+                LINKS['failover_at'] = now
+                LINKS['event'] = time.strftime('%H:%M:%S') + ' USB пропал — llama-server перезапущен через Wi-Fi'
+                head_server('restart')
+        except Exception: pass
+        time.sleep(5)
+
+def links_view():
+    v = {k: {kk: L[kk] for kk in ('up', 'rtt', 'since')} for k, L in ((k, LINKS[k]) for k in PC_AGENT)}
+    for k in PC_AGENT:
+        h = [x for x in LINKS[k]['hist'][-12:] if x is not None]
+        v[k]['avg'] = round(sorted(h)[len(h) // 2], 1) if h else None        # median of the last minute
+        v[k]['hist'] = LINKS[k]['hist']
+    return {**v, 'active': LINKS['active'], 'event': LINKS['event']}
+
 # ---------- sampler ----------
 def safe(fn, default):
     try: return fn()
@@ -971,7 +1044,8 @@ def sample_loop():
                  'head_url': read(os.path.expanduser('~/llm/head.url')),
                  'server': safe(server_info, None),
                  'cluster': safe(cfg_load, None) if os.path.exists(os.path.expanduser('~/llm/HEAD')) else None,
-                 'watchdog': dict(WATCH)}
+                 'watchdog': dict(WATCH),
+                 'links': links_view() if os.path.exists(os.path.expanduser('~/llm/HEAD')) and pc_node() else None}
         except Exception as e:
             d = {'ts': time.strftime('%H:%M:%S'), 'error': str(e),
                  'temps': [], 'mem': {}, 'bat': {}, 'procs': [], 'llama': {'state': '?'},
@@ -1153,6 +1227,7 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
       <label class="chk" id="c_pc_cuda"><input type="checkbox" id="f_pc_cuda"> 💻 ПК GPU — CUDA rpc-server</label>
       <label class="chk" id="c_pc_cpu"><input type="checkbox" id="f_pc_cpu"> 💻 ПК CPU — rpc-server</label>
       <label class="chk" id="c_phone_rpc"><input type="checkbox" id="f_phone_rpc"> 📱 Телефон — rpc-server :50100</label>
+      <div class="fields" style="margin-top:8px" id="c_link"><div style="grid-column:1/-1"><label>связь с ПК</label><select id="f_link"><option value="auto">авто: USB, при обрыве Wi-Fi</option><option value="usb">только USB</option><option value="wifi">только Wi-Fi</option></select></div></div>
       <div class="dim small" id="rhint"></div>
     </div>
     <div><div class="sub">Будет запущено</div>
@@ -1173,6 +1248,7 @@ code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--
 
 <section class="grid details">
   <div class="card" id="llmcard"><h3>🤖 LLM-сервер<span class="spacer"></span><span id="llmacts"></span></h3><div id="llm"></div></div>
+  <div class="card" id="linkcard" style="display:none"><h3>🔌 Связь с ПК<span class="spacer"></span><span id="linkpill"></span></h3><div id="links"></div></div>
   <div class="card"><h3>📋 Процессы <span class="dim" id="procnode" style="text-transform:none;letter-spacing:0"></span></h3><div id="procs"></div></div>
   <div class="card"><h3>💾 Система <span class="dim" id="sysnode" style="text-transform:none;letter-spacing:0"></span></h3><div id="sys"></div></div>
 </section>
@@ -1285,17 +1361,18 @@ const PRESETS=[
  ['💻 один (CUDA)',{llm_host:'pc',phone_rpc:false,ngl:'20',ts:''}],
  ['💻 + 📱',{llm_host:'pc',phone_rpc:true,ngl:'99',ts:'3,1'}]];
 function rolesInit(c){if(RDIRTY||!c)return;RC={...c};
-['ngl','ts','ctx','threads','kv','fa','np'].forEach(k=>$('f_'+k).value=RC[k]??'');['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>$('f_'+k).checked=!!RC[k]);rolesView();}
-function rolesRead(){['ngl','ts','ctx','threads','kv','fa','np'].forEach(k=>RC[k]=$('f_'+k).value.trim());['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>RC[k]=$('f_'+k).checked);}
+['ngl','ts','ctx','threads','kv','fa','np','link'].forEach(k=>$('f_'+k).value=RC[k]??'');if(!RC.link)$('f_link').value='auto';['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>$('f_'+k).checked=!!RC[k]);rolesView();}
+function rolesRead(){['ngl','ts','ctx','threads','kv','fa','np','link'].forEach(k=>RC[k]=$('f_'+k).value.trim());['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>RC[k]=$('f_'+k).checked);}
 function setCtx(v){$('f_ctx').value=v;if(v>8192&&$('f_kv').value==='f16')$('f_kv').value='q8_0';if(v>8192&&!$('f_np').value)$('f_np').value='1';RDIRTY=true;rolesView();}
 function kvTxt(){const fa=RC.kv!=='f16'?'on':RC.fa;return (fa!=='auto'?' -fa '+fa:'')+(RC.kv!=='f16'?' -ctk '+RC.kv+' -ctv '+RC.kv:'')+(RC.np?' -np '+RC.np:'');}
 function setHost(h){RC.llm_host=h;RDIRTY=true;rolesView();}
 function preset(i){Object.assign(RC,PRESETS[i][1]);RDIRTY=true;['ngl','ts'].forEach(k=>$('f_'+k).value=RC[k]);['pc_cuda','pc_cpu','phone_rpc'].forEach(k=>{if(k in PRESETS[i][1])$('f_'+k).checked=!!RC[k]});rolesView();}
 function rolesView(){if(!RC)return;const ph=RC.llm_host==='phone';
 document.querySelectorAll('#roles .opt').forEach(b=>b.classList.toggle('on',b.dataset.h===RC.llm_host));
-$('c_pc_cuda').classList.toggle('dis',!ph);$('c_pc_cpu').classList.toggle('dis',!ph);$('c_phone_rpc').classList.toggle('dis',ph);
+$('c_pc_cuda').classList.toggle('dis',!ph);$('c_pc_cpu').classList.toggle('dis',!ph);$('c_phone_rpc').classList.toggle('dis',ph);$('c_link').classList.toggle('dis',!ph);
 rolesRead();
-const eps=[RC.pc_cuda&&'127.0.0.1:50111 (ПК GPU)',RC.pc_cpu&&'127.0.0.1:50110 (ПК CPU)'].filter(Boolean);
+const LK={auto:'USB или Wi-Fi',usb:'USB',wifi:'Wi-Fi'}[RC.link||'auto'];
+const eps=[RC.pc_cuda&&'ПК GPU ('+LK+')',RC.pc_cpu&&'ПК CPU ('+LK+')'].filter(Boolean);
 const np=+RC.np||(RC.np===''?4:1);$('f_slot').value=RC.ctx?Math.floor(+RC.ctx/np).toLocaleString('ru')+(RC.np?'':' (np=4?)'):'';
 if(RC.kv!=='f16')$('f_fa').value='on';
 let pv;if(ph){pv='📱 llama-server -t '+RC.threads+' -c '+RC.ctx+' -ngl '+RC.ngl+kvTxt()+(RC.ts&&eps.length?' -ts '+RC.ts:'')+(eps.length?'\n   --rpc '+eps.join(', '):'\n   (без RPC, только телефон)');
@@ -1339,6 +1416,26 @@ return h+'</div>';}
 function render(){const d=D;if(!d)return;
 const wrap=document.querySelector('.wrap');wrap.style.minHeight=wrap.offsetHeight+'px';   /* no height dip -> no scroll jump */
 try{render2(d);}finally{requestAnimationFrame(()=>{wrap.style.minHeight='';});}}
+const LINKOF=p=>p===50120||p===50121?'USB':p===50110||p===50111?'Wi-Fi':'';
+const PAIR=p=>({50120:'cuda',50111:'cuda',50121:'cpu',50110:'cpu'})[p]||p;
+function linksRender(d){const L=d.links;$('linkcard').style.display=L?'':'none';if(!L)return;
+const a=L.active,pc=(allNodes(d).find(n=>n.kind==='pc')||{}),pl=pc.links||{};
+const cur=a&&a.link==='usb'?'USB':a&&a.link==='wifi'?'Wi-Fi':a&&a.link==='mixed'?'USB + Wi-Fi':null;
+$('linkpill').innerHTML=cur?`<span class="pill ${a.link==='usb'?'ok':'warn'}"><i></i>RPC по ${cur}</span>`:(d.cluster&&d.cluster.llm_host==='pc'?'<span class="pill">голова — ПК</span>':'');
+const row=(k,name,how)=>{const x=L[k]||{};const st=x.up==null?['','…']:x.up?['ok','работает']:['bad','нет связи'];
+return `<tr><td><b>${name}</b><div class="dim small">${how}</div></td><td class="r"><span class="pill ${st[0]}"><i></i>${st[1]}</span>${x.since?'<div class="dim small">с '+esc(x.since)+'</div>':''}</td><td class="r num">${x.rtt!=null?fmt(x.rtt,0)+' мс':'—'}<div class="dim small">${x.avg!=null?'~'+fmt(x.avg,0)+' за мин':''}</div></td></tr>`;};
+let h=`<table><tr><th>канал</th><th class="r">состояние</th><th class="r">пинг</th></tr>`+row('usb','🔌 USB','adb reverse · RPC :50120/:50121')+row('wifi','📶 Wi-Fi','ssh-туннели · RPC :50111/:50110')+'</table>';
+const mode={auto:'авто: USB, при обрыве Wi-Fi',usb:'только USB',wifi:'только Wi-Fi'}[(a&&a.mode)||(d.cluster||{}).link||'auto'];
+const kv=[['Режим',mode]];
+if(a)kv.push(['Сейчас llama-server',(cur||'без ПК')+(a.at?' · запущен '+a.at:'')]);
+if(pl.adb!=null)kv.push(['ПК: USB-телефон',pl.adb==='device'?'подключён'+(pl.reverse&&pl.reverse.length?' · reverse '+pl.reverse.join(', '):''):esc(pl.adb||'нет')]);
+if(pl.tunnels)kv.push(['ПК: ssh-туннели',pl.tunnels.length?pl.tunnels.join(', '):'нет']);
+h+='<div class="kv" style="margin-top:10px">'+kv.map(r=>`<span>${r[0]}</span><span title="${esc(r[1])}">${r[1]}</span>`).join('')+'</div>';
+if(a&&a.link==='wifi'&&(L.usb||{}).up&&a.mode!=='wifi')h+=`<div class="small" style="margin-top:8px;color:var(--warn)">USB снова доступен — перезапусти llama-server, чтобы перейти на него. <button class="btn sm" onclick="headAct('restart')">↻ На USB</button></div>`;
+if(L.event)h+=`<div class="small" style="margin-top:6px;color:var(--warn)">${esc(L.event)}</div>`;
+h+='<div class="chart" id="linkch" style="margin-top:10px"></div><div class="dim small legend"><span><i style="background:${css('--ok')}"></i>USB</span><span><i style="background:${css('--accent')}"></i>Wi-Fi</span> пинг агента ПК, последние 10 мин</div>';
+$('links').innerHTML=h;const n=Math.max((L.usb.hist||[]).length,(L.wifi.hist||[]).length);
+chart($('linkch'),{series:[{data:L.usb.hist||[],color:css('--ok'),name:'USB'},{data:L.wifi.hist||[],color:css('--accent'),name:'Wi-Fi'}],labels:Array.from({length:n},(_,i)=>'−'+((n-1-i)*5)+' с'),minMax:20,unit:'мс'});}
 function render2(d){
 const nodes=allNodes(d),me=nodes[0],isHead=me.role==='head',ll=d.llama||{},mm=ll.m||{},h=d.hist||{},srv=d.server||{};
 $('ts').textContent='обновлено '+d.ts;
@@ -1383,11 +1480,13 @@ if(ll.state==='up'){l+=`<div class="kv">`+[['Модель',esc(model||'—')],['
 ['Средняя генерация',avg?fmt(avg,2)+' т/с':'—'],['Обработка промпта',pp?fmt(pp,1)+' т/с':'—'],['Запросов в работе',mm.requests_processing??'—'],['Сборка',esc(ll.build||'—')]].map(r=>`<span>${r[0]}</span><span>${r[1]}</span>`).join('')+'</div>';}
 else l+='<div class="empty">llama-server не отвечает на :8080</div>';
 if(d.server){l+=`<div style="margin-top:12px" class="kv">`+[['Запуск',srv.mode==='termux'?'Termux (start-head.sh)':'systemd'],['-ngl / -ts',(srv.ngl??'—')+' / '+(srv.ts??'—')],['Потоки / ctx',(srv.threads??'—')+' / '+(srv.ctx??'—')]].map(r=>`<span>${r[0]}</span><span>${esc(r[1])}</span>`).join('')+'</div>';
-l+=`<table style="margin-top:10px"><tr><th>RPC-устройство</th><th class="r">статус</th></tr>`+((srv.rpc||[]).length?srv.rpc.map(e=>{const nn=(d.nodes||[]).find(n=>e.startsWith(n.host+':')||(n.kind==='pc'&&e.startsWith('127.0.0.1')));
-return `<tr><td class="num">${esc(e)}${nn?' <span class="dim">· '+esc(nn.name)+'</span>':''}</td><td class="r" style="color:var(${nn?(nn.online&&nn.rpc==='up'?'--ok':'--bad'):'--muted'})">${nn?(nn.online&&nn.rpc==='up'?'✓':'✗'):'?'}</td></tr>`;}).join(''):'<tr><td colspan="2" class="dim">только голова (без --rpc)</td></tr>')+'</table>';
+const act=(d.links||{}).active;const reps=act&&act.eps&&act.eps.length&&srv.mode!=='pc'?srv.rpc.map(e=>{const p=+e.split(':')[1];const a=act.eps.find(x=>LINKOF(+x.split(':')[1])&&PAIR(+x.split(':')[1])===PAIR(p));return a||e;}):(srv.rpc||[]);
+l+=`<table style="margin-top:10px"><tr><th>RPC-устройство</th><th class="r">статус</th></tr>`+(reps.length?reps.map(e=>{const lk=LINKOF(+e.split(':')[1]);const nn=(d.nodes||[]).find(n=>e.startsWith(n.host+':')||(n.kind==='pc'&&e.startsWith('127.0.0.1')));
+return `<tr><td class="num">${esc(e)}${lk?' <span class="pill" style="padding:1px 7px;font-size:11px">'+lk+'</span>':''}${nn?' <span class="dim">· '+esc(nn.name)+'</span>':''}</td><td class="r" style="color:var(${nn?(nn.online&&nn.rpc==='up'?'--ok':'--bad'):'--muted'})">${nn?(nn.online&&nn.rpc==='up'?'✓':'✗'):'?'}</td></tr>`;}).join(''):'<tr><td colspan="2" class="dim">только голова (без --rpc)</td></tr>')+'</table>';
 l+=`<details id="argsbox" ${window._argsOpen?'open':''} ontoggle="window._argsOpen=this.open" style="margin-top:10px"><summary class="muted small" style="cursor:pointer">аргументы llama-server</summary><code style="margin-top:6px">${esc(srv.args||'')}</code></details>`;
 $('llmacts').innerHTML=`<button class="btn sm" onclick="headAct('restart')">↻ Перезапуск</button>`;}
 $('llm').innerHTML=l;
+linksRender(d);
 /* procs + system of selected node */
 $('procnode').textContent='· '+sn.name;$('sysnode').textContent='· '+sn.name;
 const pr=sn.procs||[];$('procs').innerHTML=pr.length?'<table><tr><th>процесс</th><th class="r">RAM</th></tr>'+pr.map(p=>`<tr><td>${esc(p.name)}</td><td class="r">${p.mb>=1024?gb(p.mb)+' ГБ':p.mb+' МБ'}</td></tr>`).join('')+'</table>':'<div class="empty">нет данных</div>';
@@ -1558,6 +1657,7 @@ class H(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     safe(cluster_boot, None)
     threading.Thread(target=watchdog_loop, daemon=True).start()
+    threading.Thread(target=links_loop, daemon=True).start()
     threading.Thread(target=sample_loop, daemon=True).start()
     threading.Thread(target=nodes_loop, daemon=True).start()
     ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
