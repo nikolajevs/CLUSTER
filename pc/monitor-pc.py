@@ -48,6 +48,22 @@ def roles_state():
     return {'rpc-cpu': not ex('rpc-cpu.off'), 'rpc-cuda': not ex('rpc-cuda.off'), 'llm': ex('llm.on'),
             'llm_args': args, 'model': MODEL if os.path.exists(MODEL) else None}
 
+# llama-server flags the head may send, each with the shape of its value (no --log-file etc.)
+ALLOWED = {'-m': r'[A-Za-z]:\\[\w\\.-]+\.gguf', '--host': r'127\.0\.0\.1', '--port': r'8080',
+           '-c': r'\d{3,6}', '-ngl': r'\d{1,3}', '-ts': r'[\d.]+(,[\d.]+){0,7}', '-t': r'\d{1,2}',
+           '--rpc': r'(\d{1,3}\.){3}\d{1,3}:\d{2,5}(,(\d{1,3}\.){3}\d{1,3}:\d{2,5}){0,7}', '--metrics': None}
+
+def check_args(args):
+    t = args.split()
+    i = 0
+    while i < len(t):
+        f = t[i]
+        if f not in ALLOWED: raise ValueError('flag not allowed: ' + f[:20])
+        if ALLOWED[f] is None: i += 1; continue
+        if i + 1 >= len(t) or not re.fullmatch(ALLOWED[f], t[i + 1]): raise ValueError('bad value for ' + f)
+        if f == '-m' and os.path.abspath(t[i + 1]) != os.path.abspath(MODEL): raise ValueError('model must be ' + MODEL)
+        i += 2
+
 def set_roles(d):
     log = []
     for role in ('rpc-cpu', 'rpc-cuda'):
@@ -58,7 +74,7 @@ def set_roles(d):
             elif not was and d[role]: log.append(role + ' starts within 10 s')
     if 'llm' in d:
         args = (d.get('llm_args') or '').strip()
-        if re.search(r'[&|<>^%"\r\n]', args): raise ValueError('bad llm_args')
+        check_args(args)
         old = roles_state()
         if d['llm']:
             if args and args != old['llm_args']:
