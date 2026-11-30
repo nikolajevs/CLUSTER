@@ -134,6 +134,33 @@ def links_loop():                  # own thread: adb + powershell take seconds
         except Exception: pass
         time.sleep(30)
 
+# ---------- role logs (cluster-logs\<role>.log, written by cluster-pc-loop.cmd) for the head's journal ----------
+LOGS = os.path.join(R, 'cluster-logs')
+LOG_ROLES = ('rpc-cuda', 'rpc-cpu', 'usb', 'tun-cuda', 'tun-cpu', 'tun-mon', 'mon', 'llm', 'tun-llm')
+
+def log_view(query):
+    q = dict(x.split('=', 1) for x in query.split('&') if '=' in x)
+    role = q.get('role')
+    if not role:                       # list of the logs that exist
+        out = []
+        for r in LOG_ROLES:
+            p = os.path.join(LOGS, r + '.log')
+            if os.path.exists(p): out.append({'role': r, 'size': os.path.getsize(p), 'mtime': round(os.path.getmtime(p))})
+        return {'ok': True, 'logs': out}
+    if role not in LOG_ROLES: return {'ok': False, 'error': 'unknown role'}
+    n = max(10, min(2000, int(q['n']) if q.get('n', '').isdigit() else 300))
+    p = os.path.join(LOGS, role + '.log')
+    try:
+        with open(p, 'rb') as f:
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 262144)); data = f.read()
+    except OSError:
+        return {'ok': False, 'error': 'нет файла cluster-logs\\' + role + '.log'}
+    try: txt = data.decode('utf-8')
+    except UnicodeDecodeError: txt = data.decode('cp866', 'replace')     # cmd.exe console code page
+    lines = txt.splitlines()
+    if size > 262144 and lines: lines = lines[1:]
+    return {'ok': True, 'lines': lines[-n:], 'size': size, 'mtime': round(os.path.getmtime(p))}
+
 def llm_state():
     try:
         s = socket.create_connection(('127.0.0.1', 8080), timeout=1); s.close(); return 'up'
@@ -295,14 +322,19 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.split('?')[0] == '/ping':      # the head times this through USB and Wi-Fi
+        path, _, query = self.path.partition('?')
+        if path == '/ping':      # the head times this through USB and Wi-Fi
             self.send_response(200)
             self.send_header('Content-Length', '2')
             self.end_headers()
             self.wfile.write(b'ok')
             return
-        with _lock:
-            body = json.dumps({**LAST, 'hist': HIST}).encode()
+        if path == '/log':
+            try: body = json.dumps(log_view(query), ensure_ascii=False).encode()
+            except Exception as e: body = json.dumps({'ok': False, 'error': str(e)}).encode()
+        else:
+            with _lock:
+                body = json.dumps({**LAST, 'hist': HIST}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Cache-Control', 'no-store')
