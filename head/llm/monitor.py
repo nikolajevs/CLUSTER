@@ -11,6 +11,9 @@ _lock = threading.Lock()
 LAST = {}
 HIST = {'t': [], 'cpu': [], 'tmax': [], 'mem': [], 'rx': [], 'tx': [], 'tg': []}
 NODES = []            # remote cluster nodes, polled in background
+NODE_HIST = {}        # host -> {key: [values]} sampled by the head every 5 s
+NODE_HIST_KEYS = ('t', 'cpu', 'mem', 'tmax', 'gpu', 'gtemp', 'rx', 'tx')
+NODE_HIST_MAX = 720   # 1 hour at 5 s
 NODES_CFG = os.path.expanduser('~/llm/nodes.json')
 
 def head_pubkey():
@@ -293,6 +296,11 @@ def poll_node(n):
                 'enabled': d.get('enabled', True), 'ssh_port': n.get('ssh_port', 22),
                 'tg': (d.get('hist', {}).get('tg') or [0])[-1],
                 'uptime_h': d.get('uptime_h'), 'gpu': d.get('gpu'),
+                'cores': d.get('cores') or [], 'temps': tp[:6], 'load': d.get('load') or [],
+                'net': (d.get('net') or {}).get('wlan0') or {}, 'wifi_link': d.get('wifi_link'),
+                'swap_used': m.get('swap_used'), 'swap_total': m.get('swap_total'),
+                'disk': d.get('disk') or {}, 'procs': (d.get('procs') or [])[:6],
+                'rpc_count': d.get('rpc_count'), 'mode': (d.get('self') or {}).get('mode'),
                 'url': node_url(n)}
     except Exception:
         return {**n, 'online': False, 'url': node_url(n)}
@@ -315,7 +323,20 @@ def nodes_loop():
                 res = list(ex.map(poll_node, cfg))
         else:
             res = []
-        with _lock: NODES = res
+        with _lock:
+            now = time.strftime('%H:%M:%S')
+            for r in res:
+                h = NODE_HIST.setdefault(r['host'], {k: [] for k in NODE_HIST_KEYS})
+                g = r.get('gpu') or {}; net = r.get('net') or {}
+                vals = {'t': now, 'cpu': r.get('cpu'), 'mem': r.get('mem_pct'), 'tmax': r.get('tmax'),
+                        'gpu': g.get('util'), 'gtemp': g.get('temp'),
+                        'rx': net.get('rx_kbs'), 'tx': net.get('tx_kbs')} if r.get('online') else {'t': now}
+                for k in NODE_HIST_KEYS:
+                    h[k].append(vals.get(k)); del h[k][:-NODE_HIST_MAX]
+                r['hist'] = h
+            for host in list(NODE_HIST):
+                if host not in {r['host'] for r in res}: del NODE_HIST[host]
+            NODES = res
         time.sleep(5)
 
 def read(p):
@@ -627,7 +648,34 @@ def llama_stats():
                 try: vals[k] = float(v)
                 except ValueError: pass
         d['m'] = vals
+    d.update(llama_props())
     return d
+
+_props = {'ts': 0, 'val': {}}
+def llama_props():
+    if time.time() - _props['ts'] < 30: return _props['val']
+    v = {}
+    pr = http_json('http://127.0.0.1:8080/props', timeout=2) or {}
+    if pr:
+        mp = pr.get('model_path') or ''
+        v['model'] = os.path.basename(mp) or None
+        gs = pr.get('default_generation_settings') or {}
+        v['n_ctx'] = gs.get('n_ctx') or pr.get('n_ctx')
+        v['build'] = pr.get('build_info')
+    _props.update(ts=time.time(), val=v)
+    return v
+
+def server_info():
+    """Head only: how llama-server is configured (args file / systemd unit)."""
+    if not os.path.exists(os.path.expanduser('~/llm/HEAD')): return None
+    txt = head_args_get()
+    m = re.search(r'ExecStart=(.*)', txt); line = m.group(1) if m else txt
+    opt = lambda f: (lambda mm: mm.group(1) if mm else None)(re.search(r'(?:^|\s)' + f + r'\s+(\S+)', line))
+    model = opt('-m') or opt('--model')
+    return {'mode': head_mode(), 'model': os.path.basename(model) if model else None,
+            'ngl': opt('-ngl') or opt('--n-gpu-layers'), 'ts': opt('-ts') or opt('--tensor-split'),
+            'ctx': opt('-c') or opt('--ctx-size'), 'threads': opt('-t') or opt('--threads'),
+            'rpc': rpc_list(line), 'args': line.strip()[-400:]}
 
 # ---------- sampler ----------
 def safe(fn, default):
@@ -677,7 +725,8 @@ def sample_loop():
                  'wifi_link': safe(wifi_link, None), 'disk': safe(disk, {}),
                  'enabled': not os.path.exists(os.path.expanduser('~/llm/disabled')),
                  'self': {'name': device_name(), 'role': 'head' if os.path.exists(os.path.expanduser('~/llm/HEAD')) else 'worker', 'host': '127.0.0.1', 'mode': head_mode()},
-                 'head_url': read(os.path.expanduser('~/llm/head.url'))}
+                 'head_url': read(os.path.expanduser('~/llm/head.url')),
+                 'server': safe(server_info, None)}
         except Exception as e:
             d = {'ts': time.strftime('%H:%M:%S'), 'error': str(e),
                  'temps': [], 'mem': {}, 'bat': {}, 'procs': [], 'llama': {'state': '?'},
@@ -698,203 +747,315 @@ def sample_loop():
                 if len(HIST[k]) > HIST_MAX: del HIST[k][:len(HIST[k]) - HIST_MAX]
         prev_cpu, prev_net, prev_t = cur_cpu, cur_net, now
 
-PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Redmi Monitor</title><style>
-:root{color-scheme:dark}body{background:#0d1117;color:#e6edf3;font:14px/1.45 system-ui,sans-serif;margin:0;padding:14px}
-h1{font-size:17px;margin:0 0 10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1 span{color:#7d8590;font-weight:400;font-size:12px}
-.chatlink{font-size:13px;font-weight:600;text-decoration:none;color:#58a6ff;border:1px solid #30363d;border-radius:8px;padding:4px 12px;background:#161b22}
-.chatlink:hover{border-color:#58a6ff}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
-.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px}
-.card h2{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#7d8590;margin:0 0 6px}
-.big{font-size:26px;font-weight:600}.unit{font-size:13px;color:#7d8590}
-.bar{height:7px;background:#21262d;border-radius:4px;margin:6px 0;overflow:hidden}
-.bar i{display:block;height:100%;background:#3fb950;border-radius:4px;transition:width .5s}
-.warn{background:#d29922!important}.hot{background:#f85149!important}
-table{width:100%;border-collapse:collapse;font-size:12px}td{padding:1px 0}
-td:last-child{text-align:right;color:#7d8590}
-.ok{color:#3fb950}.bad{color:#f85149}.muted{color:#7d8590;font-size:11px}
-.card svg{width:100%;height:44px;display:block;margin:4px 0}
-.cores{display:flex;gap:3px;align-items:flex-end;height:34px;margin:6px 0}
-.cores div{flex:1;background:#21262d;border-radius:2px;position:relative;height:100%}
-.cores i{position:absolute;bottom:0;left:0;right:0;background:#58a6ff;border-radius:2px}
-.row{display:flex;justify-content:space-between;font-size:12px;margin:2px 0}
-.row b{font-weight:600}.row span{color:#7d8590}
-.nodes{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
-.chip{display:flex;align-items:center;gap:8px;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:5px 12px;font-size:12px;text-decoration:none;color:#e6edf3}
-.chip:hover{border-color:#58a6ff}
-.dot{width:8px;height:8px;border-radius:50%;background:#f85149;flex:none}
-.dot.on{background:#3fb950}
-.chip .role{color:#7d8590;font-size:10px;text-transform:uppercase}
-.chip .stat{color:#7d8590}
-.nodetable{width:100%;border-collapse:collapse;font-size:12px}
-.nodetable th{color:#7d8590;font-weight:400;text-align:left;padding:2px 6px 4px 0;font-size:11px}
-.nodetable td{padding:3px 6px 3px 0;border-top:1px solid #21262d}
-.nodetable a{color:#58a6ff;text-decoration:none}
-.nact{background:#21262d;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:2px 7px;font-size:12px;cursor:pointer;margin-right:4px}
-.nact:hover{border-color:#58a6ff}
-.nact.danger:hover{border-color:#f85149}
-.off{opacity:.45}
-.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-start;justify-content:center;z-index:10;padding:30px 12px;overflow:auto}
-.modal.open{display:flex}
-.mbox{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;max-width:560px;width:100%}
-.mbox h3{margin:0 0 10px;font-size:16px}
-.mbox h4{margin:14px 0 6px;font-size:12px;text-transform:uppercase;color:#7d8590;letter-spacing:.06em}
-.mbox label{display:block;font-size:12px;color:#7d8590;margin:6px 0 2px}
-.mbox input{width:100%;box-sizing:border-box;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#e6edf3;padding:7px 9px;font-size:14px}
-.mbox input:focus{outline:none;border-color:#58a6ff}
-.frow{display:flex;gap:8px}.frow>div{flex:1}
-.btn{display:inline-block;background:#238636;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:14px;font-weight:600;cursor:pointer;margin-top:12px}
+<title>Redmi Cluster</title>
+<style>
+:root{--bg:#0b0f14;--panel:#121821;--panel2:#18202b;--line:#232d3a;--text:#e6edf3;--muted:#8b98a8;--dim:#5d6b7c;
+--accent:#4c9aff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--violet:#a371f7;--orange:#f0883e;--teal:#2bc4b0;
+--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 8px 24px rgba(0,0,0,.25);color-scheme:dark}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){--bg:#f4f6f9;--panel:#fff;--panel2:#f7f9fc;--line:#e3e8ef;--text:#17202b;--muted:#5b6778;--dim:#8d99a8;
+--accent:#1f6feb;--shadow:0 1px 2px rgba(16,24,40,.06),0 4px 16px rgba(16,24,40,.05);color-scheme:light}}
+:root[data-theme=light]{--bg:#f4f6f9;--panel:#fff;--panel2:#f7f9fc;--line:#e3e8ef;--text:#17202b;--muted:#5b6778;--dim:#8d99a8;
+--accent:#1f6feb;--shadow:0 1px 2px rgba(16,24,40,.06),0 4px 16px rgba(16,24,40,.05);color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1440px;margin:0 auto;padding:16px}
+.num{font-variant-numeric:tabular-nums}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:-.01em}
+.logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),var(--violet));display:grid;place-items:center;color:#fff;font-size:15px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--panel2);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.pill i{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+.pill.ok{color:var(--ok)}.pill.ok i{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
+.pill.bad{color:var(--bad)}.pill.bad i{background:var(--bad)}
+.pill.warn{color:var(--warn)}.pill.warn i{background:var(--warn)}
+.spacer{flex:1}
+.btn{display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.danger:hover{border-color:var(--bad);color:var(--bad)}
+.btn.sm{padding:3px 8px;font-size:12px;font-weight:500}
 .btn:disabled{opacity:.5;cursor:default}
-.btn2{background:#21262d;border:1px solid #30363d;color:#e6edf3}
-.cmd{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:8px 10px;font:12px/1.5 ui-monospace,monospace;word-break:break-all;margin:6px 0}
-#installlog{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:8px;font:11px/1.4 ui-monospace,monospace;max-height:180px;overflow:auto;white-space:pre-wrap;display:none;margin-top:10px}
-#qrbox{background:#fff;border-radius:10px;padding:10px;display:table;margin:10px auto}
-#qrbox svg{display:block}
-</style><script src="/qr.js"></script></head><body>
-<h1>📱 Redmi Cluster <a class="chatlink" id="backlink" style="display:none" href="#">⬅ Кластер</a> <a class="chatlink" id="chatlink" href="#">💬 LLM-чат</a> <button class="chatlink" id="addbtn" style="cursor:pointer" onclick="openAdd()">➕ Устройство</button> <span id="ts"></span></h1>
+.muted{color:var(--muted)}.dim{color:var(--dim)}.small{font-size:12px}
+.grid{display:grid;gap:12px}
+.kpis{grid-template-columns:repeat(auto-fit,minmax(190px,1fr));margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:var(--shadow);min-width:0}
+.card h3{margin:0 0 10px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:8px}
+.card h3 .spacer{flex:1}
+.kpi .v{font-size:28px;font-weight:700;letter-spacing:-.02em;line-height:1.1}
+.kpi .u{font-size:13px;color:var(--muted);font-weight:500;margin-left:3px}
+.kpi .s{font-size:12px;color:var(--muted);margin-top:4px;min-height:17px}
+.kpi svg{display:block;width:100%;height:30px;margin-top:6px}
+.nodes{grid-template-columns:repeat(auto-fill,minmax(330px,1fr));margin-bottom:12px}
+.node .top{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.node .name{font-weight:700;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:2px 7px;border-radius:5px;background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
+.badge.head{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+.badge.pc{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 40%,var(--line))}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--bad);flex:none}.dot.on{background:var(--ok)}
+.node.off{opacity:.55}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}
+.m{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px}
+.m .l{font-size:11px;color:var(--muted)}.m .x{font-size:17px;font-weight:700;margin-top:1px}
+.m .x small{font-size:11px;color:var(--muted);font-weight:500}
+.bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:var(--ok);border-radius:3px;transition:width .4s}
+.bar i.warn{background:var(--warn)}.bar i.hot{background:var(--bad)}
+.cores{display:flex;gap:3px;align-items:flex-end;height:28px;margin:4px 0 10px}
+.cores div{flex:1;height:100%;background:var(--panel2);border:1px solid var(--line);border-radius:3px;position:relative;overflow:hidden}
+.cores i{position:absolute;left:0;right:0;bottom:0;background:var(--accent);transition:height .4s}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-size:12px}
+.kv span:nth-child(odd){color:var(--muted)}.kv span:nth-child(even){text-align:right;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gpu{border:1px solid color-mix(in srgb,var(--violet) 35%,var(--line));background:color-mix(in srgb,var(--violet) 6%,var(--panel));border-radius:8px;padding:8px 10px;margin-bottom:10px}
+.gpu .t{font-size:12px;font-weight:600;color:var(--violet);margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gpu .row{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;font-size:12px}
+.gpu b{display:block;font-size:15px}
+.actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.charts-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:18px 0 10px}
+.charts-head h2{margin:0;font-size:15px}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px}
+.seg button{background:none;border:0;color:var(--muted);font:inherit;font-size:12px;font-weight:600;padding:4px 10px;border-radius:6px;cursor:pointer}
+.seg button.on{background:var(--panel2);color:var(--text);box-shadow:0 0 0 1px var(--line)}
+.charts{grid-template-columns:repeat(auto-fill,minmax(340px,1fr));margin-bottom:12px}
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:150px;overflow:visible}
+.chart .cur{font-size:20px;font-weight:700;margin:-4px 0 6px}
+.chart .cur small{font-size:12px;color:var(--muted);font-weight:500}
+.legend{display:flex;gap:10px;font-size:11px;color:var(--muted)}.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:4px;vertical-align:middle}
+.tip{position:absolute;pointer-events:none;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;white-space:nowrap;box-shadow:var(--shadow);display:none;z-index:2}
+.details{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{padding:4px 0;border-top:1px solid var(--line);text-align:left}
+th{color:var(--muted);font-weight:500;border-top:0}
+td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+code{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 8px;display:block;word-break:break-all;color:var(--muted)}
+.toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;box-shadow:var(--shadow);font-size:13px;display:none;z-index:20}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:10;padding:30px 12px;overflow:auto}
+.modal.open{display:flex}
+.mbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;max-width:560px;width:100%}
+.mbox h3{margin:0 0 10px;font-size:16px}
+.mbox h4{margin:14px 0 6px;font-size:12px;text-transform:uppercase;color:var(--muted);letter-spacing:.06em}
+.mbox label{display:block;font-size:12px;color:var(--muted);margin:6px 0 2px}
+.mbox input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:7px 9px;font-size:14px}
+.frow{display:flex;gap:8px}.frow>div{flex:1}
+#installlog{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;font:11px/1.4 ui-monospace,monospace;max-height:180px;overflow:auto;white-space:pre-wrap;display:none;margin-top:10px}
+#qrbox{background:#fff;border-radius:10px;padding:10px;display:table;margin:10px auto}#qrbox svg{display:block}
+.empty{color:var(--dim);font-size:12px;padding:6px 0}
+@media (max-width:560px){.wrap{padding:12px}.kpis{grid-template-columns:repeat(2,1fr)}.kpis .card:last-child{grid-column:1/-1}.kpi .v{font-size:22px}.metrics{grid-template-columns:repeat(2,1fr)}.nodes,.charts,.details{grid-template-columns:1fr}.kpi .v{font-size:24px}.gpu .row{grid-template-columns:repeat(2,1fr)}}
+</style><script src="/qr.js"></script></head><body><div class="wrap">
+
+<header>
+  <div class="brand"><div class="logo">⬡</div><span id="title">Redmi Cluster</span></div>
+  <span class="pill" id="llmpill"><i></i><span>LLM …</span></span>
+  <span class="pill" id="modelpill" style="display:none"></span>
+  <span class="spacer"></span>
+  <span class="muted small num" id="ts">подключение…</span>
+  <a class="btn" id="backlink" style="display:none" href="#">⬅ Кластер</a>
+  <a class="btn primary" id="chatlink" href="#">💬 Чат</a>
+  <button class="btn" id="addbtn" onclick="openAdd()">＋ Устройство</button>
+  <button class="btn" onclick="toggleTheme()" title="Светлая / тёмная тема">🌓</button>
+</header>
+
+<section class="grid kpis" id="kpis"></section>
+<section class="grid nodes" id="nodes"></section>
+
+<div class="charts-head">
+  <h2>История</h2>
+  <div class="seg" id="nodesel"></div>
+  <span class="spacer"></span>
+  <div class="seg" id="winsel"><button data-w="300">5 мин</button><button data-w="900" class="on">15 мин</button><button data-w="3600">1 ч</button></div>
+</div>
+<section class="grid charts" id="charts"></section>
+
+<section class="grid details">
+  <div class="card" id="llmcard"><h3>🤖 LLM-сервер<span class="spacer"></span><span id="llmacts"></span></h3><div id="llm"></div></div>
+  <div class="card"><h3>📋 Процессы <span class="dim" id="procnode" style="text-transform:none;letter-spacing:0"></span></h3><div id="procs"></div></div>
+  <div class="card"><h3>💾 Система <span class="dim" id="sysnode" style="text-transform:none;letter-spacing:0"></span></h3><div id="sys"></div></div>
+</section>
+</div>
+
+<div class="toast" id="toast"></div>
+
 <div class="modal" id="addmodal"><div class="mbox">
-<h3>➕ Добавить устройство в кластер</h3>
-<h4>Способ 1 — установка по SSH (всё автоматически)</h4>
-<div class="muted">На телефоне должен быть запущен SSH с паролем: Termux → команда <b>passwd</b> (задать пароль) и <b>sshd</b>. Телефон в той же Wi-Fi сети.</div>
+<h3>＋ Добавить устройство в кластер</h3>
+<h4>Способ 1 — установка по SSH</h4>
+<div class="muted small">На телефоне в Termux: <b>passwd</b> (задать пароль) и <b>sshd</b>. Телефон в той же Wi-Fi сети.</div>
 <div class="frow"><div><label>IP телефона</label><input id="i_host" placeholder="192.168.8.xxx"></div>
 <div style="max-width:90px"><label>SSH-порт</label><input id="i_port" value="8022"></div></div>
-<div class="frow"><div><label>Пользователь</label><input id="i_user" placeholder="u0_a123 (Termux: whoami)"></div>
+<div class="frow"><div><label>Пользователь</label><input id="i_user" placeholder="u0_a123 (whoami)"></div>
 <div><label>Пароль SSH</label><input id="i_pass" type="password"></div></div>
-<button class="btn" id="i_btn" onclick="doInstall()">Установить</button>
+<button class="btn primary" style="margin-top:12px" id="i_btn" onclick="doInstall()">Установить</button>
 <pre id="installlog"></pre>
 <h4>Способ 2 — одной командой на телефоне</h4>
-<div class="muted">Отсканируй QR камерой → скопируй текст → вставь в Termux (или набери вручную):</div>
+<div class="muted small">Отсканируй QR → скопируй текст → вставь в Termux:</div>
 <div id="qrbox"></div>
-<div class="cmd" id="joincmd"></div>
-<button class="btn btn2" onclick="copyCmd()">📋 Копировать команду</button>
-<button class="btn btn2" onclick="closeAdd()">Закрыть</button>
+<code id="joincmd"></code>
+<div style="display:flex;gap:8px;margin-top:12px"><button class="btn" onclick="copyCmd()">📋 Копировать</button><button class="btn" onclick="closeAdd()">Закрыть</button></div>
 </div></div>
-<div class="nodes" id="chips"></div>
-<div class="grid">
-<div class="card" style="grid-column:1/-1"><h2>🖧 Кластер</h2><div id="cluster"></div><div class="muted" id="clinfo"></div></div>
-<div class="card"><h2>🌡 Температура</h2><div class="big" id="tmax">–</div><svg id="g_t" viewBox="0 0 300 44" preserveAspectRatio="none"></svg><table id="temps"></table></div>
-<div class="card"><h2>⚙ CPU</h2><div class="big" id="cpu">–</div><svg id="g_cpu" viewBox="0 0 300 44" preserveAspectRatio="none"></svg><div class="cores" id="cores"></div><div class="muted" id="freq"></div><div class="muted" id="load"></div></div>
-<div class="card"><h2>🧠 Память</h2><div class="big" id="mem">–</div><div class="bar"><i id="membar"></i></div><svg id="g_mem" viewBox="0 0 300 44" preserveAspectRatio="none"></svg><div class="muted" id="swap"></div><table id="procs"></table></div>
-<div class="card"><h2>🤖 LLM-сервер</h2><div class="big" id="llama">–</div><svg id="g_tg" viewBox="0 0 300 44" preserveAspectRatio="none"></svg><div id="llrows"></div></div>
-<div class="card"><h2>📶 Сеть</h2><div class="big" id="netrate">–</div><svg id="g_net" viewBox="0 0 300 44" preserveAspectRatio="none"></svg><div id="netrows"></div></div>
-<div class="card"><h2>🔋 Батарея</h2><div class="big" id="bat">–</div><div id="batrows"></div></div>
-<div class="card"><h2>💾 Диски / система</h2><div id="disks"></div><div class="muted" id="uptime"></div></div>
-</div>
+
 <script>
 const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmt=(v,d=0)=>v==null||isNaN(v)?'—':(+v).toFixed(d);
+const gb=mb=>mb==null?'—':(mb/1024).toFixed(1);
+const lvl=(v,w,h)=>v==null||w==null?'':v>=h?'hot':v>=w?'warn':'';
+const lvlLow=v=>v==null?'':v<=15?'hot':v<=30?'warn':'';
+let D=null,SEL='self',WIN=900,themeOverride=null;
+try{themeOverride=localStorage.getItem('theme');if(themeOverride)document.documentElement.dataset.theme=themeOverride;}catch(e){}
+function toggleTheme(){const cur=document.documentElement.dataset.theme||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');
+const nx=cur==='dark'?'light':'dark';document.documentElement.dataset.theme=nx;try{localStorage.setItem('theme',nx)}catch(e){};render();}
+try{const w=+localStorage.getItem('win');if(w)WIN=w;}catch(e){}
 $('chatlink').href=location.protocol+'//'+location.hostname+':8080/';
 const JOINCMD='pkg install -y curl;curl -s '+location.protocol+'//'+location.host+'/j|sh';
 $('joincmd').textContent=JOINCMD;
-function openAdd(){$('addmodal').classList.add('open');
-try{const q=qrcode(0,'M');q.addData(JOINCMD);q.make();$('qrbox').innerHTML=q.createSvgTag(8,2);}catch(e){$('qrbox').style.display='none';}}
+function openAdd(){$('addmodal').classList.add('open');try{const q=qrcode(0,'M');q.addData(JOINCMD);q.make();$('qrbox').innerHTML=q.createSvgTag(7,2);}catch(e){$('qrbox').style.display='none';}}
 function closeAdd(){$('addmodal').classList.remove('open');}
-function copyCmd(){navigator.clipboard&&navigator.clipboard.writeText(JOINCMD);}
+function copyCmd(){navigator.clipboard&&navigator.clipboard.writeText(JOINCMD);toast('Команда скопирована');}
+function toast(t,ms=4000){const el=$('toast');el.innerHTML=t;el.style.display='block';clearTimeout(el._t);el._t=setTimeout(()=>el.style.display='none',ms);}
 let pollTimer=null;
 async function doInstall(){
 const body={host:$('i_host').value.trim(),port:+$('i_port').value||22,user:$('i_user').value.trim(),password:$('i_pass').value};
-if(!body.host||!body.user){alert('Укажи IP и пользователя');return;}
+if(!body.host||!body.user){toast('Укажи IP и пользователя');return;}
 $('i_btn').disabled=true;$('installlog').style.display='block';$('installlog').textContent='запуск…';
 const r=await (await fetch('/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
 if(!r.ok){$('installlog').textContent='Ошибка: '+r.error;$('i_btn').disabled=false;return;}
-if(pollTimer)clearInterval(pollTimer);
-pollTimer=setInterval(async()=>{try{
-const s=await (await fetch('/install-status')).json();
-$('installlog').textContent=s.log.join('\\n');$('installlog').scrollTop=1e6;
-if(s.state!=='running'){clearInterval(pollTimer);pollTimer=null;$('i_btn').disabled=false;
-$('installlog').textContent+='\\n\\n'+(s.state==='done'?'✅ ГОТОВО — нода появится в таблице кластера':'❌ ОШИБКА — см. лог выше');}
-}catch(e){}},2000);}
-function svg(id,arr,color,max){const el=$(id);if(!arr||arr.length<2){el.innerHTML='';return}
-const mx=max||Math.max(...arr,1);const n=arr.length;
-const pts=arr.map((v,i)=>(i*300/(n-1)).toFixed(1)+','+(42-40*Math.min(v,mx)/mx).toFixed(1)).join(' ');
-el.innerHTML=`<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5"/>`;}
-function svg2(id,a,b,c1,c2){const el=$(id);const arr=a.concat(b);if(arr.length<2){el.innerHTML='';return}
-const mx=Math.max(...arr,1);const mk=(arr)=>{const n=arr.length;return arr.map((v,i)=>(i*300/(n-1)).toFixed(1)+','+(42-40*v/mx).toFixed(1)).join(' ')};
-el.innerHTML=`<polyline points="${mk(a)}" fill="none" stroke="${c1}" stroke-width="1.5"/><polyline points="${mk(b)}" fill="none" stroke="${c2}" stroke-width="1.5"/>`;}
-const row=(k,v)=>`<div class="row"><span>${k}</span><b>${v}</b></div>`;
-function cluster(d){
-const h=d.hist||{};
-const isHead=!d.self||d.self.role==='head';
-if(!isHead){let url=d.head_url;
-if(!url&&d.nodes&&d.nodes.length){const hd=d.nodes.find(n=>n.role==='head')||d.nodes[0];url='http://'+hd.host+':'+(hd.port||9090);}
-if(url){const bl=$('backlink');bl.style.display='';bl.href=url.replace(/\\/$/,'')+'/';}
-if((d.llama||{}).state!=='up')$('chatlink').style.display='none';
-const ab=document.getElementById('addbtn');if(ab)ab.style.display='none';}
-const self={name:(d.self&&d.self.name)||'head',role:(d.self&&d.self.role)||'head',online:true,tmax:(d.temps[0]||{}).c,cpu:d.cpu,
-mem_pct:Math.round(100*d.mem.used/d.mem.total),bat:(d.bat||{}).pct,llama:(d.llama||{}).state,rpc:d.rpc||'?',url:'#',tg:(h.tg||[]).slice(-1)[0]||0};
-const nodes=isHead?[self,...(d.nodes||[])]:[self];
-$('chips').innerHTML=nodes.map(n=>`<a class="chip" href="${n.url}"><span class="dot ${n.online?'on':''}"></span><b>${n.name}</b><span class="role">${n.role||'worker'}</span>${n.online?`<span class="stat">${n.tmax??'?'}° · ${n.mem_pct??'?'}% · 🔋${n.bat??'?'}</span>`:'<span class="stat bad">offline</span>'}</a>`).join('');
-const on=nodes.filter(n=>n.online).length;
-$('clinfo').textContent=isHead?`нод: ${nodes.length} · онлайн: ${on}`+(nodes.length===1?' · добавь ноды в ~/llm/nodes.json на головной ноде':''):'это воркер · полная таблица кластера — на головной ноде (⬅ Кластер)';
-const acts=n=>{if(n.role==='head'||!isHead||n.kind==='pc')return '';
-const h=n.host;
-return `<button class="nact" onclick="nodeAct('${h}','${n.rpc==='up'?'stop':'start'}')" title="${n.rpc==='up'?'остановить RPC':'запустить RPC'}">${n.rpc==='up'?'⏸':'▶'}</button>`+
-`<button class="nact" onclick="promote('${h}','${n.name}')" title="сделать головой">👑</button>`+
-`<button class="nact danger" onclick="removeNode('${h}','${n.name}')" title="убрать из кластера">🗑</button>`;};
-$('cluster').innerHTML='<table class="nodetable"><tr><th>нода</th><th>роль</th><th>🌡</th><th>CPU</th><th>RAM</th><th>🔋</th><th>GPU</th><th>LLM</th><th>RPC</th><th>т/с</th><th></th></tr>'+nodes.map(n=>`<tr class="${n.enabled===false?'off':''}"><td><a href="${n.url}">${n.name}</a></td><td>${n.role||'worker'}</td><td>${n.online?(n.tmax??'?')+'°':'—'}</td><td>${n.online?(n.cpu??'?')+'%':'—'}</td><td>${n.online?(n.mem_pct??'?')+'%':'—'}</td><td>${n.online?(n.bat??'?'):'—'}</td><td>${n.online&&n.gpu?(n.gpu.temp??'?')+'° '+(n.gpu.util??'?')+'% '+((n.gpu.mem_used??0)/1024).toFixed(1)+'/'+((n.gpu.mem_total??0)/1024).toFixed(1)+' ГБ':'—'}</td><td class="${n.llama==='up'?'ok':'bad'}">${n.online?(n.llama==='up'?'✓':'✗'):'offline'}</td><td class="${n.rpc==='up'?'ok':'muted'}">${n.online?(n.rpc==='up'?'✓':'—'):'—'}</td><td>${n.online?(n.tg??0):'—'}</td><td>${acts(n)}</td></tr>`).join('')+'</table>';}
+clearInterval(pollTimer);pollTimer=setInterval(async()=>{try{const s=await (await fetch('/install-status')).json();
+$('installlog').textContent=s.log.join('\n');$('installlog').scrollTop=1e6;
+if(s.state!=='running'){clearInterval(pollTimer);$('i_btn').disabled=false;$('installlog').textContent+='\n\n'+(s.state==='done'?'✅ Готово — нода появится в кластере':'❌ Ошибка — см. лог');}}catch(e){}},2000);}
+
+/* ---------- actions ---------- */
 let actTimer=null;
-async function nodeAct(host,action){
-const r=await (await fetch('/node-action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host,action})})).json();
-if(!r.ok){alert(r.error||'ошибка');return;}
-$('clinfo').textContent='выполняется '+action+'…';
-if(actTimer)clearInterval(actTimer);
-actTimer=setInterval(async()=>{try{const s=await (await fetch('/node-action-status')).json();
-if(s.state!=='running'){clearInterval(actTimer);actTimer=null;
-$('clinfo').textContent=(s.state==='done'?'✅ ':'❌ ')+s.action+': '+(s.log.slice(-2).join(' | '));}}catch(e){}},2000);}
-function promote(host,name){if(confirm('Сделать '+name+' головой кластера? Модель будет скопирована на неё, текущая голова станет воркером.'))nodeAct(host,'promote');}
-function removeNode(host,name){if(confirm('Убрать '+name+' из кластера?'))fetch('/node-action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host,action:'remove'})});}
-async function tick(){try{
-const d=await (await fetch('/api')).json();
-const h=d.hist||{};
-$('ts').textContent='обновлено '+d.ts+' · история 1 ч';
-const t=(d.temps||[])[0]||{c:0,zone:''};
-$('tmax').innerHTML=(d.temps||[]).length?t.c+'<span class="unit"> °C max ('+t.zone+')</span>':'н/д<span class="unit"> · Android закрыл датчики, нужен Termux:API</span>';
-$('tmax').style.color=t.c>60?'#f85149':t.c>45?'#d29922':'#3fb950';
-svg('g_t',h.tmax,'#d29922',80);
-$('temps').innerHTML=(d.temps||[]).slice(1).map(x=>`<tr><td>${x.zone}</td><td>${x.c} °C</td></tr>`).join('');
-$('cpu').innerHTML=d.cpu==null?(d.cores_kind==='freq'?'н/д<span class="unit"> · Android закрыл /proc/stat; столбики = частота ядер</span>':'…'):d.cpu+'<span class="unit"> %</span>';
-svg('g_cpu',h.cpu,'#58a6ff',100);
-$('cores').innerHTML=(d.cores||[]).map(v=>`<div><i style="height:${Math.max(v,2)}%"></i></div>`).join('');
-$('freq').textContent='частоты: A55 '+(d.freq?.[0]??'?')+' МГц · A76 '+(d.freq?.[1]??'?')+' МГц';
-$('load').textContent=(d.load||[]).length?'load: '+d.load.join(' ')+' (MTK-фикция)':'';
-const m=d.mem,p=Math.round(100*m.used/m.total);
-$('mem').innerHTML=(m.used/1024).toFixed(1)+'<span class="unit"> / '+(m.total/1024).toFixed(1)+' ГБ ('+p+'%)</span>';
-$('membar').style.width=p+'%';$('membar').className=p>85?'hot':p>65?'warn':'';
-svg('g_mem',h.mem,'#bc8cff',100);
-$('swap').textContent='swap: '+m.swap_used+' / '+m.swap_total+' МБ';
-$('procs').innerHTML=(d.procs||[]).map(x=>`<tr><td>${x.name}</td><td>${x.mb} МБ</td></tr>`).join('');
-const ll=d.llama||{};const up=ll.state==='up';
-$('llama').innerHTML=up?'<span class="ok">работает ✓</span>':'<span class="bad">лежит ✗</span>';
-svg('g_tg',h.tg,'#3fb950');
-let lr='';
-if(up){lr+=row('слоты заняты',(ll.slots_busy??'?')+' / '+(ll.slots_total??'?'));
-const mm=ll.m||{};
-if(mm.tokens_predicted_total!=null){
-lr+=row('сгенерировано токенов',Math.round(mm.tokens_predicted_total).toLocaleString('ru'));
-lr+=row('обработано токенов промпта',Math.round(mm.prompt_tokens_total||0).toLocaleString('ru'));
-const avg=mm.tokens_predicted_seconds_total>0?(mm.tokens_predicted_total/mm.tokens_predicted_seconds_total):0;
-lr+=row('средняя скорость',avg.toFixed(1)+' т/с');
-if(mm.requests_processing!=null)lr+=row('запросов в работе',mm.requests_processing);}
-else lr+='<div class="muted">метрики выключены</div>';}
-$('llrows').innerHTML=lr;
-const w=(d.net||{}).wlan0||{};
-$('netrate').innerHTML='↓'+(w.rx_kbs??0)+' <span class="unit">КБ/с</span> ↑'+(w.tx_kbs??0)+' <span class="unit">КБ/с</span>';
-svg2('g_net',h.rx||[],h.tx||[],'#58a6ff','#f0883e');
-let nr=row('Wi-Fi всего','↓'+(w.rx_mb??0)+' / ↑'+(w.tx_mb??0)+' МБ');
-nr+=row('сигнал Wi-Fi',(d.wifi_link??'?')+' / 70');
-const lte=(d.net||{}).ccmni0;if(lte)nr+=row('LTE (Tele2)','↓'+lte.rx_mb+' / ↑'+lte.tx_mb+' МБ');
-const u=(d.net||{}).rndis0;if(u)nr+=row('USB','↓'+u.rx_mb+' / ↑'+u.tx_mb+' МБ');
-$('netrows').innerHTML=nr;
-const b=d.bat||{};
-$('bat').innerHTML=(b.pct??'–')+'<span class="unit"> % · '+(b.status||'')+'</span>';
-$('batrows').innerHTML=row('мощность',(b.w??'?')+' Вт')+row('напряжение',(b.v??'?')+' В')+row('ток',(b.ma??'?')+' мА')+row('циклов заряда',b.cycles??'?')+row('здоровье',(b.health??'?')+' %')+row('температура',(b.temp??'?')+' °C')+(b.hint?'<div class="muted">'+b.hint+'</div>':'');
-let dk='';for(const[k,v]of Object.entries(d.disk||{})){const used=Math.round(100*(1-v.free_mb/v.total_mb));
-dk+=`<div class="row"><span>${k}</span><b>${(v.free_mb/1024).toFixed(1)} ГБ своб. из ${(v.total_mb/1024).toFixed(1)}</b></div><div class="bar"><i class="${used>85?'hot':used>70?'warn':''}" style="width:${used}%"></i></div>`;}
-$('disks').innerHTML=dk;
-$('uptime').textContent='uptime: '+(d.uptime_h??'?')+' ч';
-cluster(d);
-}catch(e){$('ts').textContent='нет связи…';}}
+async function post(url,body){return (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
+async function runAct(url,body,label){const r=await post(url,body);if(!r.ok){toast('❌ '+esc(r.error||'ошибка'));return;}
+toast('⏳ '+esc(label)+'…',60000);clearInterval(actTimer);actTimer=setInterval(async()=>{try{const s=await (await fetch('/node-action-status')).json();
+if(s.state!=='running'){clearInterval(actTimer);toast((s.state==='done'?'✅ ':'❌ ')+esc(label)+'<div class="muted small">'+esc(s.log.slice(-2).join(' · '))+'</div>',8000);}}catch(e){}},2000);}
+function nodeAct(h,a,name){const L={stop:'остановить RPC на ',start:'запустить RPC на ',promote:'сделать головой '};
+if(a==='promote'&&!confirm('Сделать '+name+' головой кластера? Модель будет скопирована, текущая голова станет воркером.'))return;
+runAct('/node-action',{host:h,action:a},L[a]+name);}
+function removeNode(h,name){if(confirm('Убрать '+name+' из кластера?'))post('/node-action',{host:h,action:'remove'}).then(()=>toast('Нода убрана'));}
+function headAct(a){if(confirm(a==='restart'?'Перезапустить llama-server? Модель загрузится заново (до пары минут).':'Остановить llama-server?'))runAct('/head-action',{action:a},'llama-server '+(a==='restart'?'перезапуск':'стоп'));}
+
+/* ---------- charts ---------- */
+function spark(arr,color,max){arr=(arr||[]).filter(v=>v!=null);if(arr.length<2)return '<svg></svg>';
+const mx=max||Math.max(...arr,1),n=arr.length,W=200,H=30;
+const p=arr.map((v,i)=>[(i*W/(n-1)).toFixed(1),(H-2-(H-4)*Math.min(v,mx)/mx).toFixed(1)]);
+return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><path d="M0,${H} L${p.map(x=>x.join(',')).join(' L')} L${W},${H}Z" fill="${color}" opacity=".12"/><polyline points="${p.map(x=>x.join(',')).join(' ')}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`;}
+function niceMax(v){if(v<=0)return 1;const q=v/4,e=Math.pow(10,Math.floor(Math.log10(q))),f=q/e;return 4*(f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*e;}
+function chart(el,o){/* o:{series:[{data,color,name}],labels,max,unit} */
+const W=el.clientWidth||340,H=150,L=34,R=6,T=8,B=20,iw=W-L-R,ih=H-T-B;
+const all=o.series.flatMap(s=>s.data.filter(v=>v!=null));
+const mx=o.max||niceMax(Math.max(...all,o.minMax||1));
+const n=Math.max(...o.series.map(s=>s.data.length),2);
+const X=i=>L+i*iw/(n-1),Y=v=>T+ih-ih*Math.min(v,mx)/mx;
+const grid=css('--line'),dim=css('--dim');
+let g='';for(let k=0;k<=4;k++){const v=mx*k/4,y=Y(v);g+=`<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="${grid}" stroke-width="1"/><text x="${L-6}" y="${y+3}" text-anchor="end" font-size="10" fill="${dim}">${v>=100?Math.round(v):+v.toFixed(v<1?2:v<10?1:0)}</text>`;}
+const lb=o.labels||[];[0,Math.floor((n-1)/2),n-1].forEach((i,j)=>{if(lb[i])g+=`<text x="${X(i)}" y="${H-4}" text-anchor="${['start','middle','end'][j]}" font-size="10" fill="${dim}">${lb[i].slice(0,5)}</text>`;});
+let p='';o.series.forEach(s=>{let d='',a='',first=null,last=null;s.data.forEach((v,i)=>{if(v==null)return;const pt=X(i).toFixed(1)+','+Y(v).toFixed(1);d+=(d?' L':'M')+pt;if(first==null)first=i;last=i;});
+if(!d)return;if(o.series.length===1)a=`<path d="${d} L${X(last).toFixed(1)},${T+ih} L${X(first).toFixed(1)},${T+ih}Z" fill="${s.color}" opacity=".12"/>`;
+p+=a+`<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6" stroke-linejoin="round"/>`;});
+el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${g}${p}<line class="xh" y1="${T}" y2="${T+ih}" stroke="${dim}" stroke-dasharray="3 3" style="display:none"/></svg><div class="tip"></div>`;
+const svg=el.querySelector('svg'),tip=el.querySelector('.tip'),xh=el.querySelector('.xh');
+const move=e=>{const r=svg.getBoundingClientRect(),cx=(e.touches?e.touches[0].clientX:e.clientX)-r.left;
+const i=Math.max(0,Math.min(n-1,Math.round((cx-L)/iw*(n-1))));xh.setAttribute('x1',X(i));xh.setAttribute('x2',X(i));xh.style.display='';
+tip.innerHTML=`<span class="muted">${esc(lb[i]||'')}</span> `+o.series.map(s=>`<b style="color:${s.color}">${fmt(s.data[i],o.dec??1)}</b>`).join(' / ')+' '+esc(o.unit||'');
+tip.style.display='block';tip.style.left=Math.min(Math.max(X(i)-tip.offsetWidth/2,0),W-tip.offsetWidth)+'px';tip.style.top='-6px';};
+svg.addEventListener('mousemove',move);svg.addEventListener('touchmove',move,{passive:true});
+svg.addEventListener('mouseleave',()=>{tip.style.display='none';xh.style.display='none';});}
+
+/* ---------- model ---------- */
+function selfNode(d){const h=d.hist||{},m=d.mem||{},b=d.bat||{},g=(d.net||{}).wlan0||{},s=d.self||{};
+return {host:'self',name:s.name||'head',role:s.role||'head',kind:s.mode==='windows'?'pc':'phone',online:true,cpu:d.cpu,cores:d.cores||[],cores_kind:d.cores_kind,
+tmax:(d.temps||[])[0]?.c,temps:d.temps||[],mem_used:m.used,mem_total:m.total,mem_pct:m.total?Math.round(100*m.used/m.total):null,swap_used:m.swap_used,swap_total:m.swap_total,
+bat:b.pct,bat_status:b.status,bat_w:b.w,bat_temp:b.temp,bat_hint:b.hint,llama:(d.llama||{}).state,rpc:d.rpc,net:g,wifi_link:d.wifi_link,uptime_h:d.uptime_h,load:d.load||[],
+gpu:d.gpu,disk:d.disk||{},procs:d.procs||[],enabled:d.enabled,freq:d.freq,
+hist:{t:h.t||[],cpu:h.cpu||[],mem:h.mem||[],tmax:h.tmax||[],rx:h.rx||[],tx:h.tx||[],tg:h.tg||[]},step:3,url:'#'};}
+function allNodes(d){const me=selfNode(d);const isHead=me.role==='head';return isHead?[me,...(d.nodes||[]).map(n=>({...n,step:5,kind:n.kind||(n.mode==='windows'?'pc':'phone')}))]:[me];}
+
+/* ---------- render ---------- */
+function kpi(label,val,unit,sub,sp){return `<div class="card kpi"><h3>${label}</h3><div class="v num">${val}<span class="u">${unit||''}</span></div><div class="s">${sub||''}</div>${sp||''}</div>`;}
+function metric(label,val,unit,pct,w,h,cls){return `<div class="m"><div class="l">${label}</div><div class="x num">${val}<small> ${unit||''}</small></div>${pct!=null?`<div class="bar"><i class="${cls??lvl(pct,w,h)}" style="width:${Math.max(0,Math.min(100,pct))}%"></i></div>`:''}</div>`;}
+function nodeCard(n,isHead){
+const role=n.kind==='pc'?'pc':n.role;const on=n.online;
+let h=`<div class="card node ${on&&n.enabled!==false?'':'off'}"><div class="top"><span class="dot ${on?'on':''}"></span><span class="name" title="${esc(n.name)}">${esc(n.name)}</span><span class="badge ${role}">${role==='pc'?'ПК':role==='head'?'голова':'воркер'}</span><span class="spacer"></span>`;
+h+=on?`<span class="pill ${n.rpc==='up'?'ok':''}" title="RPC">${n.role==='head'?(n.llama==='up'?'LLM ✓':'LLM ✗'):'RPC '+(n.rpc==='up'?'✓'+(n.rpc_count>1?' ×'+n.rpc_count:''):'—')}</span>`:'<span class="pill bad"><i></i>offline</span>';
+h+='</div>';
+if(!on)return h+'<div class="empty">нет связи с нодой</div></div>';
+h+='<div class="metrics">'+metric('CPU',fmt(n.cpu,0),'%',n.cpu,70,90)+metric('RAM',gb(n.mem_used),'/ '+gb(n.mem_total)+' ГБ',n.mem_pct,75,90)
++metric('Темп.',fmt(n.tmax,0),'°C',n.tmax==null?null:n.tmax,55,70)+metric(n.bat!=null?'Батарея':'Сеть',n.bat!=null?fmt(n.bat):fmt((n.net||{}).rx_kbs,0),n.bat!=null?'%':'КБ/с',n.bat,null,null,lvlLow(n.bat))+'</div>';
+if((n.cores||[]).length)h+=`<div class="cores" title="${n.cores_kind==='freq'?'частота ядер':'загрузка ядер'}">${n.cores.map(v=>`<div><i style="height:${Math.max(2,Math.min(100,v))}%"></i></div>`).join('')}</div>`;
+const g=n.gpu;if(g)h+=`<div class="gpu"><div class="t">🎮 ${esc(g.name||'GPU')}</div><div class="row num"><div><span class="muted">загрузка</span><b>${fmt(g.util)}%</b></div><div><span class="muted">VRAM</span><b>${gb(g.mem_used)}/${gb(g.mem_total)}</b></div><div><span class="muted">темп.</span><b>${fmt(g.temp)}°</b></div><div><span class="muted">мощн.</span><b>${g.w!=null?fmt(g.w,0)+' Вт':'—'}</b></div></div><div class="bar"><i style="width:${g.mem_total?100*g.mem_used/g.mem_total:0}%;background:var(--violet)"></i></div></div>`;
+const net=n.net||{};
+h+=`<div class="kv"><span>Сеть ↓/↑</span><span>${fmt(net.rx_kbs,1)} / ${fmt(net.tx_kbs,1)} КБ/с</span><span>Wi-Fi</span><span>${n.wifi_link!=null?Math.round(100*n.wifi_link/70)+' %':'—'}</span>`
++(n.bat!=null?`<span>Батарея</span><span>${esc(n.bat_status||'')}${n.bat_w!=null?' · '+fmt(n.bat_w,1)+' Вт':''}</span>`:'')
++((n.load||[]).length?`<span>Load</span><span>${n.load.join(' ')}</span>`:'')+`<span>Uptime</span><span>${n.uptime_h!=null?(n.uptime_h>=48?fmt(n.uptime_h/24,1)+' дн':fmt(n.uptime_h,1)+' ч'):'—'}</span></div>`;
+if(isHead&&n.role!=='head'&&n.kind!=='pc'&&n.host!=='self'){const a=n.rpc==='up'?'stop':'start';
+h+=`<div class="actions"><button class="btn sm" onclick="nodeAct('${esc(n.host)}','${a}','${esc(n.name)}')">${a==='stop'?'⏸ Остановить RPC':'▶ Запустить RPC'}</button><button class="btn sm" onclick="nodeAct('${esc(n.host)}','promote','${esc(n.name)}')">👑 Сделать головой</button><button class="btn sm danger" onclick="removeNode('${esc(n.host)}','${esc(n.name)}')">🗑</button></div>`;}
+return h+'</div>';}
+
+function render(){const d=D;if(!d)return;
+const nodes=allNodes(d),me=nodes[0],isHead=me.role==='head',ll=d.llama||{},mm=ll.m||{},h=d.hist||{},srv=d.server||{};
+$('ts').textContent='обновлено '+d.ts;
+document.title=(ll.state==='up'?'● ':'○ ')+'Redmi Cluster';
+const lp=$('llmpill');lp.className='pill '+(ll.state==='up'?'ok':'bad');lp.querySelector('span').textContent=ll.state==='up'?(ll.slots_busy?'LLM генерирует':'LLM готов'):'LLM не работает';
+const model=ll.model||srv.model;if(model){$('modelpill').style.display='';$('modelpill').textContent=model.replace(/\.gguf$/,'');}
+if(!isHead){$('addbtn').style.display='none';let url=d.head_url;if(url){$('backlink').style.display='';$('backlink').href=url.replace(/\/$/,'')+'/';}if(ll.state!=='up')$('chatlink').style.display='none';}
+/* KPIs */
+const tg=(h.tg||[]).filter(v=>v>0);const tgNow=(h.tg||[]).slice(-1)[0]||0;
+const avg=mm.tokens_predicted_seconds_total>0?mm.tokens_predicted_total/mm.tokens_predicted_seconds_total:null;
+const pp=mm.prompt_seconds_total>0?mm.prompt_tokens_total/mm.prompt_seconds_total:null;
+const on=nodes.filter(n=>n.online);
+const ramU=on.reduce((a,n)=>a+(n.mem_used||0),0),ramT=on.reduce((a,n)=>a+(n.mem_total||0),0);
+const vU=on.reduce((a,n)=>a+((n.gpu||{}).mem_used||0),0),vT=on.reduce((a,n)=>a+((n.gpu||{}).mem_total||0),0);
+let k='';
+k+=kpi('⚡ Генерация',tgNow?fmt(tgNow,1):(avg?fmt(avg,1):'—'),'т/с',tgNow?'сейчас':'средняя за всё время',spark((h.tg||[]).slice(-200),css('--ok')));
+k+=kpi('📥 Промпт',pp?fmt(pp,1):'—','т/с',mm.prompt_tokens_total!=null?Math.round(mm.prompt_tokens_total).toLocaleString('ru')+' токенов всего':'');
+k+=kpi('🧮 Сгенерировано',mm.tokens_predicted_total!=null?Math.round(mm.tokens_predicted_total).toLocaleString('ru'):'—','',ll.slots_total!=null?'слоты: '+(ll.slots_busy||0)+' / '+ll.slots_total+(mm.requests_deferred?' · в очереди '+mm.requests_deferred:''):'');
+k+=kpi('🖧 Ноды',on.length+'<span class="u">/ '+nodes.length+'</span>','',nodes.map(n=>`<span style="color:var(${n.online?'--ok':'--bad'})">●</span> ${esc(n.name).slice(0,14)}`).join(' &nbsp;'));
+k+=kpi('🧠 Память кластера',gb(ramU),'/ '+gb(ramT)+' ГБ',vT?'VRAM '+gb(vU)+' / '+gb(vT)+' ГБ':'',`<div class="bar"><i class="${lvl(100*ramU/(ramT||1),75,90)}" style="width:${100*ramU/(ramT||1)}%"></i></div>`);
+$('kpis').innerHTML=k;
+$('nodes').innerHTML=nodes.map(n=>nodeCard(n,isHead)).join('');
+/* chart node selector */
+if(!nodes.find(n=>n.host===SEL))SEL='self';
+$('nodesel').innerHTML=nodes.map(n=>`<button class="${n.host===SEL?'on':''}" onclick="SEL='${esc(n.host)}';render()">${esc(n.name).slice(0,16)}</button>`).join('');
+const sn=nodes.find(n=>n.host===SEL)||me;const hs=sn.hist||{};const cnt=Math.max(2,Math.round(WIN/(sn.step||3)));
+const sl=a=>(a||[]).slice(-cnt);const lbl=sl(hs.t);
+const C=[];
+if(sn.host==='self'&&sn.role==='head')C.push({t:'⚡ Скорость генерации',u:'т/с',s:[{data:sl(hs.tg),color:css('--ok'),name:'т/с'}],cur:fmt(tgNow,1)});
+C.push({t:'⚙ CPU',u:'%',max:100,s:[{data:sl(hs.cpu),color:css('--accent'),name:'CPU'}],cur:fmt(sn.cpu,0)});
+C.push({t:'🧠 RAM',u:'%',max:100,s:[{data:sl(hs.mem),color:css('--violet'),name:'RAM'}],cur:fmt(sn.mem_pct,0)});
+if(sn.gpu||(hs.gpu||[]).some(v=>v!=null))C.push({t:'🎮 GPU',u:'%',max:100,s:[{data:sl(hs.gpu),color:css('--violet'),name:'GPU'}],cur:fmt((sn.gpu||{}).util,0)});
+C.push({t:'🌡 Температура',u:'°C',minMax:50,s:[{data:sl(hs.tmax).map(v=>v||null),color:css('--orange'),name:'max'}].concat((hs.gtemp||[]).some(v=>v!=null)?[{data:sl(hs.gtemp),color:css('--violet'),name:'GPU'}]:[]),cur:fmt(sn.tmax,0)});
+C.push({t:'📶 Сеть',u:'КБ/с',legend:[['↓ приём',css('--accent')],['↑ отдача',css('--orange')]],s:[{data:sl(hs.rx),color:css('--accent')},{data:sl(hs.tx),color:css('--orange')}],cur:fmt((sn.net||{}).rx_kbs,1)+' / '+fmt((sn.net||{}).tx_kbs,1)});
+$('charts').innerHTML=C.map((c,i)=>`<div class="card"><h3>${c.t}<span class="spacer"></span>${c.legend?'<span class="legend">'+c.legend.map(l=>`<span><i style="background:${l[1]}"></i>${l[0]}</span>`).join('')+'</span>':''}</h3><div class="cur num">${c.cur}<small> ${c.u}</small></div><div class="chart" id="ch${i}"></div></div>`).join('');
+C.forEach((c,i)=>chart($('ch'+i),{series:c.s,labels:lbl,max:c.max,minMax:c.minMax,unit:c.u}));
+/* LLM details */
+let l='';
+if(ll.state==='up'){l+=`<div class="kv">`+[['Модель',esc(model||'—')],['Контекст',ll.n_ctx??srv.ctx??'—'],['Слоты',(ll.slots_busy||0)+' / '+(ll.slots_total??'?')],
+['Средняя генерация',avg?fmt(avg,2)+' т/с':'—'],['Обработка промпта',pp?fmt(pp,1)+' т/с':'—'],['Запросов в работе',mm.requests_processing??'—'],['Сборка',esc(ll.build||'—')]].map(r=>`<span>${r[0]}</span><span>${r[1]}</span>`).join('')+'</div>';}
+else l+='<div class="empty">llama-server не отвечает на :8080</div>';
+if(d.server){l+=`<div style="margin-top:12px" class="kv">`+[['Запуск',srv.mode==='termux'?'Termux (start-head.sh)':'systemd'],['-ngl / -ts',(srv.ngl??'—')+' / '+(srv.ts??'—')],['Потоки / ctx',(srv.threads??'—')+' / '+(srv.ctx??'—')]].map(r=>`<span>${r[0]}</span><span>${esc(r[1])}</span>`).join('')+'</div>';
+l+=`<table style="margin-top:10px"><tr><th>RPC-устройство</th><th class="r">статус</th></tr>`+((srv.rpc||[]).length?srv.rpc.map(e=>{const nn=(d.nodes||[]).find(n=>e.startsWith(n.host+':')||(n.kind==='pc'&&e.startsWith('127.0.0.1')));
+return `<tr><td class="num">${esc(e)}${nn?' <span class="dim">· '+esc(nn.name)+'</span>':''}</td><td class="r" style="color:var(${nn?(nn.online&&nn.rpc==='up'?'--ok':'--bad'):'--muted'})">${nn?(nn.online&&nn.rpc==='up'?'✓':'✗'):'?'}</td></tr>`;}).join(''):'<tr><td colspan="2" class="dim">только голова (без --rpc)</td></tr>')+'</table>';
+l+=`<details style="margin-top:10px"><summary class="muted small" style="cursor:pointer">аргументы llama-server</summary><code style="margin-top:6px">${esc(srv.args||'')}</code></details>`;
+$('llmacts').innerHTML=`<button class="btn sm" onclick="headAct('restart')">↻ Перезапуск</button>`;}
+$('llm').innerHTML=l;
+/* procs + system of selected node */
+$('procnode').textContent='· '+sn.name;$('sysnode').textContent='· '+sn.name;
+const pr=sn.procs||[];$('procs').innerHTML=pr.length?'<table><tr><th>процесс</th><th class="r">RAM</th></tr>'+pr.map(p=>`<tr><td>${esc(p.name)}</td><td class="r">${p.mb>=1024?gb(p.mb)+' ГБ':p.mb+' МБ'}</td></tr>`).join('')+'</table>':'<div class="empty">нет данных</div>';
+let sy='';for(const[kk,v]of Object.entries(sn.disk||{})){const u=Math.round(100*(1-v.free_mb/v.total_mb));
+sy+=`<div class="kv"><span>${kk==='root'?'Система':'Данные'}</span><span>${gb(v.free_mb)} ГБ свободно из ${gb(v.total_mb)}</span></div><div class="bar" style="margin-bottom:10px"><i class="${lvl(u,70,85)}" style="width:${u}%"></i></div>`;}
+sy+='<div class="kv">'+[['Swap',sn.swap_total?sn.swap_used+' / '+sn.swap_total+' МБ':'—'],['Частоты',(sn.freq||[]).some(x=>x)?sn.freq.map(x=>x??'?').join(' / ')+' МГц':'—'],
+['Датчики',(sn.temps||[]).slice(0,4).map(t=>esc(t.zone)+' '+fmt(t.c,0)+'°').join(', ')||'—']].map(r=>`<span>${r[0]}</span><span title="${esc(r[1])}">${r[1]}</span>`).join('')+'</div>';
+if(sn.bat_hint)sy+=`<div class="dim small" style="margin-top:8px">${esc(sn.bat_hint)}</div>`;
+$('sys').innerHTML=sy;}
+
+document.querySelectorAll('#winsel button').forEach(b=>{b.classList.toggle('on',+b.dataset.w===WIN);b.onclick=()=>{WIN=+b.dataset.w;try{localStorage.setItem('win',WIN)}catch(e){}
+document.querySelectorAll('#winsel button').forEach(x=>x.classList.toggle('on',x===b));render();};});
+let fails=0;
+async function tick(){try{D=await (await fetch('/api',{cache:'no-store'})).json();fails=0;render();}catch(e){if(++fails>1)$('ts').textContent='нет связи…';}}
+addEventListener('resize',()=>{clearTimeout(window._rz);window._rz=setTimeout(render,150);});
 tick();setInterval(tick,3000);
 </script></body></html>"""
 
@@ -989,6 +1150,23 @@ class H(BaseHTTPRequestHandler):
                 NODE_ACTION.update(state='running', log=[], action=action, host=host, rc=None)
             threading.Thread(target=node_action_worker, args=(node, action), daemon=True).start()
             self._send(json.dumps({'ok': True, 'action': action}), 'application/json')
+        elif p == '/head-action':
+            action = d.get('action')
+            if action not in ('restart', 'stop'):
+                self._send(json.dumps({'ok': False, 'error': 'bad action'}), 'application/json')
+                return
+            with _lock:
+                if NODE_ACTION['state'] == 'running':
+                    self._send(json.dumps({'ok': False, 'error': 'busy'}), 'application/json')
+                    return
+                NODE_ACTION.update(state='running', log=[], action='llama-' + action, host='head', rc=None)
+            def work():
+                ok, err = head_server(action)
+                with _lock:
+                    NODE_ACTION['log'].append(f'llama-server {action}: ' + ('ok' if ok else err))
+                    NODE_ACTION.update(state='done' if ok else 'failed', rc=0 if ok else 1)
+            threading.Thread(target=work, daemon=True).start()
+            self._send(json.dumps({'ok': True}), 'application/json')
         elif p == '/leave':
             host = d.get('host') or client
             with _lock:
