@@ -1,0 +1,3 @@
+# Runtime logs written by the node scripts (snapshots live in logs/)
+head/llm/*.log
+worker/llm/*.log
