@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Redmi monitor v2: extended dashboard with history graphs, LLM & network stats."""
-import json, os, re, shlex, subprocess, tempfile, threading, time, socket, urllib.request
+import json, os, re, shlex, shutil, subprocess, tempfile, threading, time, socket, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -50,6 +50,89 @@ def ssh_run(host, port, script, logfn, timeout=120):
         logfn(line.rstrip('\n'))
     return p.wait(timeout=timeout)
 
+# ---------- head llama-server control (systemd on Linux head, Termux on Android head) ----------
+SVC = '/etc/systemd/system/llama-server.service'
+SERVER_ARGS = os.path.expanduser('~/llm/server.args')     # Termux head: llama-server args, one line
+START_HEAD = os.path.expanduser('~/llm/start-head.sh')    # Termux head: starts llama-server (+monitor)
+DEFAULT_ARGS = ('-m $HOME/llm/qwen3b.gguf --host 0.0.0.0 --port 8080 -t 2 -c 4096 --metrics')
+
+def head_mode():
+    return 'systemd' if os.path.exists(SVC) and shutil.which('systemctl') else 'termux'
+
+def head_args_get():
+    if head_mode() == 'systemd':
+        return read(SVC) or ''
+    return read(SERVER_ARGS) or DEFAULT_ARGS
+
+def head_args_set(txt):
+    """Persist new llama-server args (systemd unit text or server.args line). True on success."""
+    if head_mode() == 'systemd':
+        tmp = os.path.expanduser('~/llm/llama-server.service.tmp')
+        with open(tmp, 'w') as f: f.write(txt)
+        try:
+            r = subprocess.run(['sudo', '-n', 'sh', '-c', f'cp {tmp} {SVC} && systemctl daemon-reload'],
+                               capture_output=True, text=True, timeout=15)
+            return r.returncode == 0, (r.stderr or '').strip()[-120:]
+        finally:
+            os.unlink(tmp)
+    tmp = SERVER_ARGS + '.tmp'
+    with open(tmp, 'w') as f: f.write(txt.strip() + '\n')
+    os.replace(tmp, SERVER_ARGS)
+    return True, ''
+
+def head_server(cmd):
+    """cmd: 'restart' | 'stop'. Returns (ok, err)."""
+    if head_mode() == 'systemd':
+        r = subprocess.run(['sudo', '-n', 'systemctl', cmd, 'llama-server'],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode == 0, (r.stderr or '').strip()[-120:]
+    if cmd == 'stop':
+        pid = read(os.path.expanduser('~/llm/server.pid'))
+        try:
+            if pid: os.kill(int(pid), 15)
+        except Exception: pass
+        try: os.unlink(os.path.expanduser('~/llm/server.pid'))
+        except Exception: pass
+        return True, ''
+    if not os.path.exists(START_HEAD):
+        return False, 'нет ~/llm/start-head.sh'
+    if not os.path.exists(SERVER_ARGS):
+        head_args_set(head_args_get())
+    r = subprocess.run(['sh', START_HEAD, 'server'], capture_output=True, text=True, timeout=30)
+    return r.returncode == 0, ((r.stderr or '') + (r.stdout or '')).strip()[-120:]
+
+def rpc_list(txt):
+    m = re.search(r'--rpc\s+(\S+)', txt)
+    return [e for e in (m.group(1).split(',') if m else []) if e]
+
+def rpc_edit(txt, add=None, remove=None):
+    """Add/remove one host:port in the --rpc list of an args/unit text."""
+    eps = rpc_list(txt)
+    if remove: eps = [e for e in eps if e != remove]
+    if add and add not in eps: eps.append(add)
+    txt = re.sub(r'\s*--rpc\s+\S+', '', txt)
+    if not eps: return txt
+    flag = ' --rpc ' + ','.join(eps)
+    if 'ExecStart=' in txt:
+        return re.sub(r'(ExecStart=[^\n]*)', lambda mm: mm.group(1) + flag, txt, count=1)
+    return txt.rstrip() + flag
+
+def head_rpc_update(log, add=None, remove=None):
+    try:
+        txt = head_args_get()
+        new = rpc_edit(txt, add=add, remove=remove)
+        if new == txt:
+            log('head llama-server: rpc list unchanged')
+            return
+        ok, err = head_args_set(new)
+        if not ok:
+            log('head args not saved: ' + err); return
+        ok, err = head_server('restart')
+        log(f'head llama-server ({head_mode()}): restarted, rpc ' + ('+' + add if add else '-' + str(remove))
+            if ok else 'head restart failed: ' + err)
+    except Exception as e:
+        log('head restart error: ' + str(e))
+
 def node_action_worker(node, action):
     global NODE_ACTION
     def log(s):
@@ -59,55 +142,28 @@ def node_action_worker(node, action):
     host = node['host']; port = node.get('ssh_port', 22)
     try:
         log(f'== {action} {node.get("name", host)} ({host})')
+        ep = f"{host}:{node.get('rpc_port', 50100)}"
         if action == 'stop':
             rc = ssh_run(host, port,
                 "touch llm/disabled; "
                 "[ -f llm/rpc.pid ] && kill $(cat llm/rpc.pid) 2>/dev/null; "
                 "rm -f llm/rpc.pid; echo RPC-STOPPED", log)
+            # head keeps serving on its own (or remaining workers)
+            head_rpc_update(log, remove=ep)
         elif action == 'start':
-            # remove RPC endpoint from our llama-server and restart (rebuild without dead node)
-            try:
-                svc = '/etc/systemd/system/llama-server.service'
-                txt = read(svc) or ''
-                new = re.sub(r'\s*--rpc\s+\S+', '', txt)
-                if new != txt:
-                    tmp = os.path.expanduser('~/llm/llama-server.service.tmp')
-                    with open(tmp, 'w') as f: f.write(new)
-                    r = subprocess.run(['sudo', '-n', 'sh', '-c',
-                                        f'cp {tmp} {svc} && systemctl daemon-reload && systemctl restart llama-server'],
-                                       capture_output=True, text=True, timeout=30)
-                    os.unlink(tmp)
-                    log('head llama-server: rpc flag removed' if r.returncode == 0
-                        else 'head restart skipped (sudo): ' + (r.stderr or '').strip()[-120:])
-            except Exception as e:
-                log('head restart error: ' + str(e))
             rc = ssh_run(host, port,
                 "rm -f llm/disabled; "
                 "[ -f llm/rpc.pid ] && kill $(cat llm/rpc.pid) 2>/dev/null; sleep 1; "
                 "B=llm/llama-b12845; R=$B/ggml-rpc-server; [ -x $R ] || R=$B/rpc-server; "
-                "LD_LIBRARY_PATH=$B nohup $R -H 0.0.0.0 -p 50100 > llm/rpc.log 2>&1 & "
+                "LD_LIBRARY_PATH=$B nohup $R -H 0.0.0.0 -p 50100 -t 4 > llm/rpc.log 2>&1 & "
                 "echo $! > llm/rpc.pid; sleep 2; echo RPC-STARTED", log)
-            # re-attach node to distributed inference
-            try:
-                svc = '/etc/systemd/system/llama-server.service'
-                txt = read(svc) or ''
-                ep = f"{host}:{node.get('rpc_port', 50100)}"
-                if '--rpc' in txt:
-                    new = re.sub(r'(--rpc\s+)(\S+)',
-                                 lambda m: m.group(1) + (m.group(2) if ep in m.group(2) else m.group(2) + ',' + ep), txt)
+            # (re)attach node; a restarted rpc-server always needs a head restart
+            if rc == 0:
+                if ep in rpc_list(head_args_get()):
+                    ok, err = head_server('restart')
+                    log('head llama-server: restarted to reconnect rpc' if ok else 'head restart failed: ' + err)
                 else:
-                    new = txt.replace('--metrics', f'--metrics --rpc {ep}')
-                if new != txt:
-                    tmp = os.path.expanduser('~/llm/llama-server.service.tmp')
-                    with open(tmp, 'w') as f: f.write(new)
-                    r = subprocess.run(['sudo', '-n', 'sh', '-c',
-                                        f'cp {tmp} {svc} && systemctl daemon-reload && systemctl restart llama-server'],
-                                       capture_output=True, text=True, timeout=30)
-                    os.unlink(tmp)
-                    log('head llama-server: rpc endpoint added, reloading model' if r.returncode == 0
-                        else 'head restart skipped (sudo)')
-            except Exception as e:
-                log('head restart error: ' + str(e))
+                    head_rpc_update(log, add=ep)
         elif action == 'promote':
             # copy model head -> worker, then flip roles
             log('copying model to new head (may take minutes)...')
@@ -121,30 +177,28 @@ def node_action_worker(node, action):
                 with _lock: NODE_ACTION.update(state='failed', rc=p.returncode)
                 return
             log('model copied; starting llama-server on new head...')
+            scp2 = scp[:-2] + [START_HEAD, f'node@{host}:llm/start-head.sh']
+            subprocess.run(scp2, capture_output=True, text=True, timeout=60)
+            args = shlex.quote(re.sub(r'\s*--rpc\s+\S+', '', DEFAULT_ARGS))
             rc = ssh_run(host, port,
                 "rm -f llm/disabled HEAD; touch llm/HEAD; "
                 "[ -f llm/rpc.pid ] && kill $(cat llm/rpc.pid) 2>/dev/null; rm -f llm/rpc.pid; "
-                "B=llm/llama-b12845; "
-                "pkill -x llama-server 2>/dev/null; sleep 1; "
-                "LD_LIBRARY_PATH=$B nohup $B/llama-server -m llm/qwen3b.gguf --host 0.0.0.0 --port 8080 -t 2 -c 4096 --metrics > llm/server.log 2>&1 & "
+                f"[ -f llm/server.args ] || echo {args} > llm/server.args; "
+                "if [ -f llm/start-head.sh ]; then sh llm/start-head.sh server; else "
+                "B=llm/llama-b12845; pkill -x llama-server 2>/dev/null; sleep 1; "
+                "LD_LIBRARY_PATH=$B nohup $B/llama-server $(cat llm/server.args) > llm/server.log 2>&1 & "
+                "echo $! > llm/server.pid; fi; "
                 "echo NEW-HEAD-STARTED", log, timeout=120)
             if rc == 0:
                 # demote self: remove HEAD marker, strip rpc flag, stop own llama-server
                 try: os.unlink(os.path.expanduser('~/llm/HEAD'))
                 except Exception: pass
                 try:
-                    svc = '/etc/systemd/system/llama-server.service'
-                    txt = read(svc) or ''
+                    txt = head_args_get()
                     new = re.sub(r'\s*--rpc\s+\S+', '', txt)
-                    if new != txt:
-                        tmp = os.path.expanduser('~/llm/llama-server.service.tmp')
-                        with open(tmp, 'w') as f: f.write(new)
-                        subprocess.run(['sudo', '-n', 'sh', '-c', f'cp {tmp} {svc} && systemctl daemon-reload'],
-                                       capture_output=True, timeout=15)
-                        os.unlink(tmp)
+                    if new != txt: head_args_set(new)
                 except Exception: pass
-                subprocess.run(['sudo', '-n', 'systemctl', 'stop', 'llama-server'],
-                               capture_output=True, timeout=15)
+                head_server('stop')
                 myip = lan_ip_to(host)
                 body = json.dumps({'name': device_name(), 'host': myip, 'port': PORT,
                                    'role': 'worker', 'ssh_port': 22}).encode()
@@ -381,6 +435,9 @@ def procs():
     try:
         o = subprocess.run(['ps', '-eo', 'pmem,rss,comm', '--sort=-rss'],
                            capture_output=True, text=True, timeout=5).stdout
+        if len(o.split('\n')) < 3:   # toybox ps (Android) has -k instead of --sort
+            o = subprocess.run(['ps', '-A', '-o', '%MEM,RSS,NAME', '-k', '-RSS'],
+                               capture_output=True, text=True, timeout=5).stdout
         out = []
         for line in o.split('\n')[1:7]:
             f = line.split()
@@ -390,7 +447,7 @@ def procs():
 
 def disk():
     out = {}
-    for name, path in (('root', '/'), ('home', '/home')):
+    for name, path in (('root', '/'), ('home', os.path.expanduser('~'))):
         try:
             st = os.statvfs(path)
             out[name] = {'free_mb': st.f_bavail * st.f_frsize // 2**20,
@@ -506,7 +563,7 @@ def sample_loop():
                  'llama': ll, 'rpc': safe(rpc_state, '?'), 'net': net,
                  'wifi_link': safe(wifi_link, None), 'disk': safe(disk, {}),
                  'enabled': not os.path.exists(os.path.expanduser('~/llm/disabled')),
-                 'self': {'name': device_name(), 'role': 'head' if os.path.exists(os.path.expanduser('~/llm/HEAD')) else 'worker', 'host': '127.0.0.1'},
+                 'self': {'name': device_name(), 'role': 'head' if os.path.exists(os.path.expanduser('~/llm/HEAD')) else 'worker', 'host': '127.0.0.1', 'mode': head_mode()},
                  'head_url': read(os.path.expanduser('~/llm/head.url'))}
         except Exception as e:
             d = {'ts': time.strftime('%H:%M:%S'), 'error': str(e),
@@ -648,7 +705,7 @@ const h=d.hist||{};
 const isHead=!d.self||d.self.role==='head';
 if(!isHead){let url=d.head_url;
 if(!url&&d.nodes&&d.nodes.length){const hd=d.nodes.find(n=>n.role==='head')||d.nodes[0];url='http://'+hd.host+':'+(hd.port||9090);}
-if(url){const bl=$('backlink');bl.style.display='';bl.href=url.replace(/\/$/,'')+'/';}
+if(url){const bl=$('backlink');bl.style.display='';bl.href=url.replace(/\\/$/,'')+'/';}
 if((d.llama||{}).state!=='up')$('chatlink').style.display='none';
 const ab=document.getElementById('addbtn');if(ab)ab.style.display='none';}
 const self={name:(d.self&&d.self.name)||'head',role:(d.self&&d.self.role)||'head',online:true,tmax:(d.temps[0]||{}).c,cpu:d.cpu,

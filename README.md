@@ -23,7 +23,8 @@
 CLUSTER/
 ├── head/
 │   ├── llm/          — monitor.py, join.sh, qr.js, nodes.json, служебные скрипты головы
-│   └── systemd/      — юниты systemd, sudoers для монитора, конфиг journald (для Linux-головы)
+│   ├── systemd/      — юниты systemd, sudoers для монитора, конфиг journald (для Linux-головы)
+│   └── termux-boot/  — автозапуск головы в Termux (redmi-head.sh)
 ├── worker/
 │   ├── llm/          — start-worker.sh, head.url
 │   └── termux-boot/  — автозапуск Termux:Boot (redmi-cluster.sh)
@@ -37,10 +38,11 @@ CLUSTER/
 | Файл | Назначение |
 |---|---|
 | `monitor.py` | Монитор + кластерный UI :9090: графики, батарея, термозоны, LLM-статистика, таблица нод, автоподключение (`/join.sh`, `/j`, `/head.pub`), API `/join`, `/leave`, `/install`, `/node-action` (stop/start/promote/remove). Один код для головы и воркера (роль по файлу `~/llm/HEAD`) |
+| `start-head.sh` | Голова в Termux (MIUI): запускает llama-server с аргументами из `~/llm/server.args` (pid в `server.pid`) и монитор; `start-head.sh server` — перезапуск только llama-server |
 | `join.sh` | Установщик ноды: python/openssh, monitor.py, llama.cpp, ключ головы, rpc-server :50100 и монитор, автозапуск, регистрация. Идемпотентен |
 | `qr.js` | Локальная генерация QR-кода с командой подключения (qrcode-generator, MIT) |
 | `nodes.json` | Список нод; монитор перечитывает каждые 5 с |
-| `rpc-on.sh` | Добавляет `--rpc 192.168.8.124:50100` в llama-server.service (нужен `SUDO_PASS`) |
+| `rpc-on.sh` | (Linux-голова) Добавляет `--rpc 192.168.8.124:50100` в llama-server.service (нужен `SUDO_PASS`) |
 | `sudoers.sh` | Восстанавливает `/etc/sudoers.d/cluster-monitor` после OTA (нужен `SUDO_PASS`) |
 | `restart-mon.sh`, `set-headurl.sh` | Обновить монитор / адрес головы на воркере |
 | `check-dist.sh`, `load-check.sh`, `worker-mem.sh`, `sudo-check.sh` | Диагностика: распределение весов, нагрузка, память воркера, ssh/sudo |
@@ -54,6 +56,27 @@ CLUSTER/
 | `termux-boot/redmi-cluster.sh` | Termux:Boot: wake-lock → sshd → start-worker.sh |
 
 `monitor.py` на воркере идентичен голове (раздаётся при подключении), поэтому в репозитории один экземпляр.
+
+## Голова в Termux (стоковый MIUI)
+
+Монитор сам определяет режим головы: если есть `/etc/systemd/system/llama-server.service` и
+`systemctl` — управляет через systemd (как раньше на Ubuntu Touch), иначе — Termux-режим:
+
+- аргументы llama-server лежат в `~/llm/server.args` (одна строка, `$HOME` раскрывается). Модель, `-t`,
+  `-c`, `-ngl` правятся там руками; кнопки монитора меняют только список `--rpc`;
+- ▶/⏸ у воркера в UI: запуск/остановка его rpc-server + добавление/удаление его адреса из `--rpc` и
+  перезапуск llama-server на голове через `start-head.sh server`; 👑 работает так же через `start-head.sh`.
+
+Установка (Termux из F-Droid + Termux:Boot):
+
+```sh
+pkg install -y python openssh
+mkdir -p ~/llm ~/.termux/boot
+# llama.cpp b12845 android-arm64 → ~/llm/llama-b12845/, модель → ~/llm/qwen3b.gguf
+# из репозитория: head/llm/{monitor.py,start-head.sh,join.sh,qr.js,nodes.json} → ~/llm/
+#                 head/termux-boot/redmi-head.sh → ~/.termux/boot/ (chmod +x)
+sh ~/llm/start-head.sh      # llama-server :8080 + монитор :9090
+```
 
 ## Подключение ноды
 
