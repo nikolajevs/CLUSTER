@@ -20,7 +20,7 @@ pkill -x llama-server 2>/dev/null   # never pkill -f: it matches our own shell
 sleep 1
 # auto: USB only if (1) the PC agent answers through adb reverse (9092) -- a TCP connect to 5012x
 # is not enough, adbd keeps a stale listener after adb drops -- and (2) the PC rpc-servers already
-# hold this model in their -c cache (~/llm/rpc.warm, written by the monitor after a full load).
+# hold this model in their -c cache (~/llm/rpc.warm: keys of the configs the monitor saw fully loaded).
 # A cold load pushes GBs of weights and has killed adb mid-upload, so it always goes over Wi-Fi.
 pick_rpc() {
   python - "$1" "$(cat "$LLM_DIR/rpc.link" 2>/dev/null || echo auto)" <<'PY'
@@ -37,9 +37,12 @@ def weights_key(a):
     m = re.search(r'--rpc\s+(\S+)', a)
     pairs = sorted({('cuda' if int(p) in (50111, 50120) else 'cpu') if h == '127.0.0.1' and p.isdigit() and int(p) in USB else ep
                     for ep in (m.group(1).split(',') if m else []) for h, _, p in [ep.rpartition(':')]})
-    return '|'.join([os.path.basename(opt('-m', '--model')), opt('-ngl', '--n-gpu-layers'), opt('-ts', '--tensor-split'), '+'.join(pairs)])
+    # a speculative draft (-md) also lives in the rpc-servers' cache: a new draft is a cold load
+    md = os.path.basename(opt('-md', '--model-draft', '--spec-draft-model'))
+    return '|'.join([os.path.basename(opt('-m', '--model')) + ('+' + md if md else ''), opt('-ngl', '--n-gpu-layers'),
+                     opt('-ts', '--tensor-split'), '+'.join(pairs)])
 key = weights_key(args)
-try: warm = open(os.path.expanduser('~/llm/rpc.warm')).read().strip() == key
+try: warm = key in open(os.path.expanduser('~/llm/rpc.warm')).read().split()   # one key per line
 except OSError: warm = False
 why = mode
 if mode == 'usb': usb = True

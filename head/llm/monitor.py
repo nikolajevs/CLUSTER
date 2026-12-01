@@ -833,7 +833,7 @@ def server_info():
             'ngl': opt('-ngl') or opt('--n-gpu-layers'), 'ts': opt('-ts') or opt('--tensor-split'),
             'ctx': opt('-c') or opt('--ctx-size'), 'threads': opt('-t') or opt('--threads'),
             'kv': opt('-ctk') or opt('--cache-type-k') or 'f16', 'fa': opt('-fa') or opt('--flash-attn'),
-            'np': opt('-np') or opt('--parallel'),
+            'np': opt('-np') or opt('--parallel'), 'draft': opt('-md') or opt('--model-draft'),
             'rpc': rpc_list(line), 'args': line.strip()[-400:]}
 
 # ---------- cluster roles: who runs llama-server (head) and who serves RPC (workers) ----------
@@ -849,10 +849,16 @@ PC_RPC_USB = {'pc_cuda': '127.0.0.1:50120', 'pc_cpu': '127.0.0.1:50121'}  # USB 
 RPC_LINK = os.path.expanduser('~/llm/rpc.link')       # auto | usb | wifi, read by start-head.sh
 CFG_DEFAULT = {'llm_host': 'phone', 'pc_cuda': True, 'pc_cpu': True, 'phone_rpc': False,
                'ngl': '99', 'ts': '13,7', 'ctx': '2048', 'threads': '2', 'model_phone': None,
-               'kv': 'f16', 'fa': 'auto', 'np': '', 'link': 'auto'}
+               'kv': 'f16', 'fa': 'auto', 'np': '', 'link': 'auto', 'draft': ''}
 CFG_NUM = {'ngl': r'\d{1,3}', 'ctx': r'\d{3,6}', 'threads': r'\d{1,2}', 'ts': r'(\d+(\.\d+)?)(,\d+(\.\d+)?){0,7}|',
-           'kv': r'f16|q8_0|q4_0', 'fa': r'on|off|auto', 'np': r'\d{1,2}|', 'link': r'auto|usb|wifi'}
-CFG_TEXT = ('ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np', 'link')
+           'kv': r'f16|q8_0|q4_0', 'fa': r'on|off|auto', 'np': r'\d{1,2}|', 'link': r'auto|usb|wifi',
+           'draft': r'[A-Za-z0-9_./$-]*'}
+CFG_TEXT = ('ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np', 'link', 'draft')
+# Speculative decoding: a small model of the same family (same vocab) drafts tokens, the main model
+# checks several of them in one pass. The draft runs on a PC rpc-server, never in the phone's RAM:
+# on the CPU worker when it is on (VRAM is full with 7B at 32k), else on the GPU one. Phone head only.
+DRAFT_MODEL = '/data/local/tmp/llm/qwen0.5b.gguf'      # Qwen2.5-0.5B-Instruct Q8_0, for Qwen2.5-7B
+DRAFT_ARGS = '--spec-type draft-simple -ngld 99 --spec-draft-n-max 8 --spec-draft-p-min 0.75'   # without --spec-type the draft loads but is never used
 
 def args_to_cfg(line):
     """llama-server args -> the cfg fields they set (short or long flag forms)."""
@@ -867,7 +873,8 @@ def args_to_cfg(line):
            'ngl': opt('-ngl', '--n-gpu-layers', '--gpu-layers'), 'ts': opt('-ts', '--tensor-split') or '',
            'ctx': opt('-c', '--ctx-size'), 'threads': opt('-t', '--threads'), 'model_phone': opt('-m', '--model'),
            'kv': opt('-ctk', '--cache-type-k') or 'f16', 'fa': opt('-fa', '--flash-attn') or 'auto',
-           'np': opt('-np', '--parallel') or ''}
+           'np': opt('-np', '--parallel') or '',
+           'draft': opt('-md', '--model-draft', '--spec-draft-model') or ''}
     if re.search(r'(?:^|\s)(-fa|--flash-attn)(\s+-|\s*$)', line): out['fa'] = 'on'   # bare -fa (old syntax)
     return {k: v for k, v in out.items() if v is not None}
 
@@ -909,6 +916,10 @@ def phone_args(c):
     a += kv_args(c)
     if c.get('ts') and eps: a += f" -ts {c['ts']}"
     if eps: a += ' --rpc ' + ','.join(eps)
+    if c.get('draft') and eps:   # RPCn = n-th --rpc endpoint (start-head.sh keeps the order)
+        a += f" -md {c['draft']} -devd RPC{len(eps) - 1} {DRAFT_ARGS}"
+        kv = c.get('kv') or 'f16'
+        if kv != 'f16': a += f' -ctkd {kv} -ctvd {kv}'
     return a + ' --metrics'
 
 def kv_args(c):
@@ -1154,11 +1165,12 @@ def cfg_save(path, c):
 def cfg_desc(c):
     if c.get('llm_host') == 'pc': w = '💻 голова' + (' + 📱 rpc' if c.get('phone_rpc') else '')
     else: w = '📱 голова' + ''.join(x for k, x in (('pc_cuda', ' + 💻 GPU'), ('pc_cpu', ' + 💻 CPU')) if c.get(k))
-    return f"{w}, -c {c.get('ctx')}, KV {c.get('kv') or 'f16'}, -ngl {c.get('ngl')}" + (f", -ts {c['ts']}" if c.get('ts') else '')
+    return (f"{w}, -c {c.get('ctx')}, KV {c.get('kv') or 'f16'}, -ngl {c.get('ngl')}" + (f", -ts {c['ts']}" if c.get('ts') else '')
+            + (', черновик ' + os.path.basename(c['draft']) if c.get('draft') and c.get('llm_host') != 'pc' else ''))
 
 # user presets for the roles panel (~/llm/presets.json): the panel fields without the model
 PRESETS_FILE = os.path.expanduser('~/llm/presets.json')
-PRESET_KEYS = ('llm_host', 'pc_cuda', 'pc_cpu', 'phone_rpc', 'ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np', 'link')
+PRESET_KEYS = ('llm_host', 'pc_cuda', 'pc_cpu', 'phone_rpc', 'ngl', 'ts', 'ctx', 'threads', 'kv', 'fa', 'np', 'link', 'draft')
 
 def presets_load():
     try:
@@ -1348,7 +1360,12 @@ LINK_HIST = 120                                       # 5 s samples -> 10 min
 LINKS = {'usb': {'up': None, 'rtt': None, 'down_n': 0, 'since': None, 'hist': []},
          'wifi': {'up': None, 'rtt': None, 'down_n': 0, 'since': None, 'hist': []},
          'active': None, 'event': None, 'failover_at': None, 'usb_up_at': None, 'gen': None, 'gen_at': 0}
-RPC_WARM = os.path.expanduser('~/llm/rpc.warm')   # weights key the PC rpc-servers hold in their -c cache
+RPC_WARM = os.path.expanduser('~/llm/rpc.warm')   # weights keys the PC rpc-servers hold in their -c cache, one per line
+
+def warm_keys():
+    """Every config fully loaded since the PC cache was last seen empty: its tensors stay in the -c cache,
+    so switching the draft (or -ts) back and forth does not force a cold Wi-Fi load each time."""
+    return (read(RPC_WARM) or '').split()
 
 def ping_agent(port, timeout=3):
     """Round trip of GET /ping through a tunnel, ms; None if the PC agent did not answer."""
@@ -1436,8 +1453,8 @@ def links_cache(a, now):
     if cache is not None and cache < 500:                   # PC cache emptied: next load is cold again
         try: os.unlink(RPC_WARM)
         except OSError: pass
-    elif loaded and (read(RPC_WARM) or '').strip() != a['key']:
-        with open(RPC_WARM, 'w') as f: f.write(a['key'] + '\n')   # full load done: the rpc-servers hold it now
+    elif loaded and a['key'] not in warm_keys():
+        with open(RPC_WARM, 'w') as f: f.write('\n'.join(warm_keys()[-7:] + [a['key']]) + '\n')   # full load done: the rpc-servers hold it now
     # back to USB: loaded over Wi-Fi with a warm cache, USB up for 2 min, nobody generating for 2 min
     # chat activity = generated tokens beyond the watchdog's 1-token probes. gen - probes only grows on
     # real requests (a probe counted by the watchdog before the next sample only dips it for a moment)
@@ -1448,7 +1465,7 @@ def links_cache(a, now):
         elif v > LINKS['gen']: LINKS.update(gen=v, gen_at=now)
         LINKS['gen_raw'] = gen
     last = max(LINKS['failover_at'] or 0, a.get('start') or 0)
-    if (a.get('link') == 'wifi' and a.get('mode') == 'auto' and loaded and (read(RPC_WARM) or '').strip() == a['key']
+    if (a.get('link') == 'wifi' and a.get('mode') == 'auto' and loaded and a['key'] in warm_keys()
             and LINKS['usb_up_at'] and now - LINKS['usb_up_at'] > 120 and now - LINKS['gen_at'] > 120
             and not (LAST.get('llama') or {}).get('slots_busy') and now - last > 600):
         LINKS['failover_at'] = now
@@ -1463,7 +1480,7 @@ def links_view():
         v[k]['hist'] = LINKS[k]['hist']
     a = LINKS['active'] or {}
     return {**v, 'active': LINKS['active'], 'event': LINKS['event'],
-            'warm': bool(a.get('key')) and (read(RPC_WARM) or '').strip() == a.get('key')}
+            'warm': bool(a.get('key')) and a.get('key') in warm_keys()}
 
 # ---------- sampler ----------
 def safe(fn, default):
@@ -2017,6 +2034,7 @@ select.inp{width:auto}
               <div><label for="f_fa">flash attn</label><select id="f_fa"><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select></div>
               <div><label for="f_np">-np слоты</label><input id="f_np" inputmode="numeric" placeholder="авто"></div>
               <div><label for="f_slot">на слот</label><input id="f_slot" disabled></div>
+              <div style="grid-column:1/-1" id="c_draft"><label for="f_draft">спекулятивное декодирование (📱 голова + ПК)</label><select id="f_draft"><option value="">выкл</option><option value="/data/local/tmp/llm/qwen0.5b.gguf">черновик Qwen2.5-0.5B на ПК (CPU, если включён)</option></select></div>
             </div>
             <div class="frow" style="margin-top:10px">
               <span class="muted small">контекст:</span>
@@ -2518,9 +2536,10 @@ const PRESETS=[
  ['📱 один',{llm_host:'phone',pc_cuda:false,pc_cpu:false,phone_rpc:false,ngl:'0',ts:''}],
  ['💻 один (CUDA)',{llm_host:'pc',phone_rpc:false,ngl:'20',ts:''}],
  ['💻 + 📱',{llm_host:'pc',phone_rpc:true,ngl:'99',ts:'3,1'}]];
-const FKEYS=['ngl','ts','ctx','threads','kv','fa','np','link'],CKEYS=['pc_cuda','pc_cpu','phone_rpc'];
+const FKEYS=['ngl','ts','ctx','threads','kv','fa','np','link','draft'],CKEYS=['pc_cuda','pc_cpu','phone_rpc'];
 function presetList(){return PRESETS.map(p=>({name:p[0],cfg:p[1],builtin:true})).concat(((D||{}).presets||[]).map(p=>({name:p.name,cfg:p.cfg})));}
-function formSet(c){FKEYS.forEach(k=>{if(k in c)$('f_'+k).value=c[k]??'';});if(!$('f_link').value)$('f_link').value='auto';if(!$('f_kv').value)$('f_kv').value='f16';if(!$('f_fa').value)$('f_fa').value='auto';
+function formSet(c){const sd=$('f_draft');if(c.draft&&![...sd.options].some(o=>o.value===c.draft))sd.add(new Option(c.draft.split('/').pop(),c.draft));
+FKEYS.forEach(k=>{if(k in c)$('f_'+k).value=c[k]??'';});if(!$('f_link').value)$('f_link').value='auto';if(!$('f_kv').value)$('f_kv').value='f16';if(!$('f_fa').value)$('f_fa').value='auto';
 CKEYS.forEach(k=>{if(k in c)$('f_'+k).checked=!!c[k];});}
 function rolesInit(c){if(RDIRTY||!c)return;RC={...c};formSet(RC);rolesView();}
 function rolesRead(){FKEYS.forEach(k=>RC[k]=$('f_'+k).value.trim());CKEYS.forEach(k=>RC[k]=$('f_'+k).checked);}
@@ -2531,13 +2550,14 @@ function preset(i){const p=presetList()[i];if(!p||!RC)return;Object.assign(RC,p.
 function resetRoles(){RDIRTY=false;rolesInit((D||{}).cluster);}
 function rolesView(){if(!RC)return;const ph=RC.llm_host==='phone';
 document.querySelectorAll('#roles .opt').forEach(b=>b.classList.toggle('on',b.dataset.h===RC.llm_host));
-$('c_pc_cuda').classList.toggle('dis',!ph);$('c_pc_cpu').classList.toggle('dis',!ph);$('c_phone_rpc').classList.toggle('dis',ph);$('c_link').classList.toggle('dis',!ph);
+$('c_pc_cuda').classList.toggle('dis',!ph);$('c_pc_cpu').classList.toggle('dis',!ph);$('c_phone_rpc').classList.toggle('dis',ph);$('c_link').classList.toggle('dis',!ph);$('c_draft').classList.toggle('dis',!ph);
 rolesRead();
 const LK={auto:'USB или Wi-Fi',usb:'USB',wifi:'Wi-Fi'}[RC.link||'auto'];
 const eps=[RC.pc_cuda&&'ПК GPU ('+LK+')',RC.pc_cpu&&'ПК CPU ('+LK+')'].filter(Boolean);
 const np=+RC.np||(RC.np===''?4:1);$('f_slot').value=RC.ctx?Math.floor(+RC.ctx/np).toLocaleString('ru')+(RC.np?'':' (np=4?)'):'';
 if(RC.kv!=='f16'){$('f_fa').value='on';RC.fa='on';}
 let pv;if(ph){pv='📱 llama-server -t '+RC.threads+' -c '+RC.ctx+' -ngl '+RC.ngl+kvTxt()+(RC.ts&&eps.length?' -ts '+RC.ts:'')+(eps.length?'\n   --rpc '+eps.join(', '):'\n   (без RPC, только телефон)');
+if(RC.draft)pv+=eps.length?'\n   -md '+RC.draft.split('/').pop()+' → '+(RC.pc_cpu?'ПК CPU':'ПК GPU'):'\n   (черновик -md только с ПК-воркером — выключен)';
 pv+='\n💻 '+([RC.pc_cuda&&'rpc-cuda',RC.pc_cpu&&'rpc-cpu'].filter(Boolean).join(' + ')||'ничего');}
 else{pv='💻 llama-server (CUDA) -c '+RC.ctx+' -ngl '+RC.ngl+kvTxt()+(RC.phone_rpc&&RC.ts?' -ts '+RC.ts:'')+(RC.phone_rpc?'\n   --rpc телефон:50100':'')+'\n📱 '+(RC.phone_rpc?'rpc-server :50100 -t '+RC.threads:'только монитор')+', чат :8080 → ПК';}
 $('rprev').textContent=pv;
@@ -2557,7 +2577,9 @@ const ngl=Math.min(+c.ngl||0,n)/n,ts=(c.ts||'').split(',').map(Number).filter(x=
 const split=(devs,off)=>{let w=devs.map((x,i)=>ts.length?(ts[i]||0):(x.budget||1));const sw=w.reduce((a,b)=>a+b,0)||1;devs.forEach((x,i)=>x.share=off*w[i]/sw);};
 let devs;
 if(c.llm_host!=='pc'){const rpc=[c.pc_cuda&&GPU,c.pc_cpu&&PCR].filter(Boolean);const off=rpc.length?ngl:0;split(rpc,off);
-PH.share=1-off;PH.extra=emb+(off>=1?0:emb);if(rpc.length&&off>=1)rpc[rpc.length-1].extra=emb;devs=[...rpc,PH];}
+PH.share=1-off;PH.extra=emb+(off>=1?0:emb);if(rpc.length&&off>=1)rpc[rpc.length-1].extra=emb;
+if(c.draft&&rpc.length){const dd=rpc[rpc.length-1];dd.extra=(dd.extra||0)+830+Math.round(6144*ctx*(KVB[c.kv]||2)/2**20);}  /* 0.5B Q8_0 draft: weights + compute + its own KV */
+devs=[...rpc,PH];}
 else{const gp=[GPU,...(c.phone_rpc?[PH]:[])];split(gp,ngl);PCR.share=1-ngl;PCR.extra=emb+(ngl>=1?0:emb);if(ngl>=1)GPU.extra=emb;devs=[...gp,PCR];}
 return devs.map(x=>({name:x.name,share:x.share,need:Math.round(lay*x.share+kv*x.share+(x.extra||0)+x.buf),budget:x.budget})).filter(x=>x.share>0||x.extra);}
 function memFit(p){if(!p)return null;return {bad:p.filter(x=>x.budget&&x.need>x.budget),warn:p.filter(x=>x.budget&&x.need<=x.budget&&x.need>0.92*x.budget)};}
