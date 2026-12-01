@@ -11,6 +11,9 @@ jobs:
         run: python3 tests/check_page.py
       - name: Shell syntax
         run: sh -n head/llm/start-head.sh && sh -n head/llm/ensure-head.sh
+      - name: start-head.sh waits for the PC rpc-servers (fake llama-server)
+        timeout-minutes: 2
+        run: python3 tests/start_head_test.py
       - name: Dashboard smoke test (fake cluster, real monitor.py)
         timeout-minutes: 5
         run: python3 tests/smoke_monitor.py

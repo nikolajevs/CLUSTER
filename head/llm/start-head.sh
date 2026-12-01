@@ -60,7 +60,13 @@ def fix(m):
         out.append(ep)
     return '--rpc ' + ','.join(out)
 new = re.sub(r'--rpc\s+(\S+)', fix, args)
-link = 'none' if not chosen else ('usb' if all(int(e[-5:]) >= 50120 for e in chosen) else
+# llama.cpp drops an --rpc worker it cannot reach and loads that worker's layers into the phone's RAM
+# instead (7B: LMK then kills all of Termux). --device RPC0..N-1 makes it exit at once in that case.
+m = re.search(r'--rpc\s+(\S+)', new)
+eps = [e for e in m.group(1).split(',') if e] if m else []
+if eps and not re.search(r'(?:^|\s)(?:--device|-dev)\s', new):
+    new += ' --device ' + ','.join('RPC%d' % i for i in range(len(eps)))
+link ='none' if not chosen else ('usb' if all(int(e[-5:]) >= 50120 for e in chosen) else
                                    'wifi' if all(int(e[-5:]) < 50120 for e in chosen) else 'mixed')
 open(os.path.expanduser('~/llm/rpc.active'), 'w').write(
     '%s %s %d %s %s %s\n' % (link, ','.join(chosen) or '-', time.time(), mode, why, key.replace(' ', '_')))
@@ -87,28 +93,57 @@ crash_guard() {
   return 0
 }
 
+# Every --rpc worker must answer before llama-server starts. llama.cpp skips a worker it cannot reach
+# and loads the model into the phone instead: 7B + 32k KV is more than the free RAM, so Android's LMK
+# kills all of Termux ~40 s later (01.12.2026: head rebooted while the PC was not reachable yet).
+# --list-devices connects to each worker (hello + memory query) and exits without loading anything.
+# Prints the workers that did not answer; returns 1 if any.
+rpc_down() {
+  eps=$(printf '%s\n' "$1" | sed -n 's/.*--rpc[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p')
+  [ -n "$eps" ] || return 0
+  n=$(printf '%s\n' "$eps" | tr ',' '\n' | grep -c .)
+  out=$(LD_LIBRARY_PATH="$BIN_DIR" timeout 30 "$BIN_DIR/llama-server" --rpc "$eps" --list-devices 2>&1)
+  [ "$(printf '%s\n' "$out" | grep -cE '^[[:space:]]*RPC[0-9]+:')" -ge "$n" ] && return 0
+  printf '%s\n' "$out" | sed -n 's/.*Failed to connect to \([^[:space:]]*\).*/\1/p' | tr '\n' ' '
+  return 1
+}
+
 RC=0
 if [ -f "$LLM_DIR/llm.off" ]; then
   echo "llm.off: llama-server runs on another node (cluster roles) — skipped"
 elif ! crash_guard; then
   echo "llm.crashloop: llama-server died on start 3 times in 15 min (out of memory?) — skipped; see the monitor"
 elif [ -x "$BIN_DIR/llama-server" ]; then
+  # keep the previous run's log: after a reboot it is the only trace of what went wrong
+  [ -s "$LLM_DIR/server.log" ] && mv -f "$LLM_DIR/server.log" "$LLM_DIR/server.log.prev"
   : > "$LLM_DIR/server.log"
-  # Supervisor loop: llama-server exits at once if an --rpc endpoint is not up yet
-  # (e.g. head boots before the PC/workers), so restart it every 10 s until it stays.
+  # Supervisor loop: wait until every --rpc worker answers (head boots before the PC, USB/Wi-Fi not
+  # up yet), then run llama-server and restart it 10 s after it exits.
   # server.pid holds the loop; killing it (TERM) also stops llama-server.
   (
     trap '' HUP
-    trap 'kill $CH 2>/dev/null; exit 0' TERM INT
+    trap '[ -n "$CH" ] && kill $CH 2>/dev/null; exit 0' TERM INT
+    CH= WAITING= WAITED=
     while :; do
       A=$(cat "$ARGS_FILE")
       case "$A" in *--rpc*) A=$(pick_rpc "$A" 2>>"$LLM_DIR/server.log" || cat "$ARGS_FILE") ;; esac
+      if ! D=$(rpc_down "$A"); then
+        D=${D:-"no answer in 30 s"}
+        [ -n "$WAITING" ] && [ "$WAITED" = "$D" ] ||
+          echo "== waiting for RPC workers ($D) - llama-server not started, retry every 10 s" >> "$LLM_DIR/server.log"
+        WAITING=1 WAITED=$D
+        sleep 10 & wait $!
+        continue
+      fi
+      [ -n "$WAITING" ] && echo "== RPC workers answer" >> "$LLM_DIR/server.log"
+      WAITING= WAITED=
       echo "== start: $A" >> "$LLM_DIR/server.log"
       eval "set -- $A"
       LD_LIBRARY_PATH="$BIN_DIR" "$BIN_DIR/llama-server" "$@" >> "$LLM_DIR/server.log" 2>&1 &
       CH=$!
       wait $CH
       echo "== llama-server exited (rc $?), restart in 10 s" >> "$LLM_DIR/server.log"
+      CH=
       sleep 10 & wait $!
     done
   ) > /dev/null 2>&1 &
