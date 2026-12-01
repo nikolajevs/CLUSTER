@@ -1087,11 +1087,21 @@ def link_detail(t0):
 def server_log_hint():
     """Last meaningful line of the head's server.log while the model loads."""
     t = read(os.path.expanduser('~/llm/server.log')) or ''
-    lines = [l for l in t.splitlines()[-200:] if re.search(r'load_tensors|offload|llama_model_load|RPC|exited|error|failed', l)]
+    lines = [l for l in t.splitlines()[-200:] if not l.startswith('== start')
+             and re.search(r'load_tensors|offload|llama_model_load|RPC|exited|error|failed', l)]
     if not lines: return ''
     l = lines[-1].strip()
     if 'exited' in l: return 'llama-server упал, перезапуск через 10 с'
+    if l.startswith('== waiting for RPC'):
+        m = re.search(r'\((.*)\)', l)
+        return 'ждём воркеры ПК, не отвечают: ' + (m.group(1).strip() if m else '?') + ' (модель в память телефона не грузится)'
     return re.sub(r'^\S*:\s*', '', l)[:90]
+
+def rpc_waiting():
+    """start-head.sh is holding llama-server back until the PC rpc-servers answer (last '== ' line of server.log)."""
+    t = read(os.path.expanduser('~/llm/server.log')) or ''
+    marks = [l for l in t.splitlines()[-200:] if l.startswith('== ')]
+    return bool(marks) and marks[-1].startswith('== waiting for RPC')
 
 def wait_ready(local, timeout=420):
     """Poll :8080 until the model answers: /health 503 = loading, 200 = loaded; then 1 test token."""
@@ -1110,6 +1120,11 @@ def wait_ready(local, timeout=420):
         crashes = (read(os.path.expanduser('~/llm/server.log')) or '').count('exited') - seen_exit if local else 0
         if crashes: hint = f'llama-server упал ×{crashes}, цикл перезапускает его'
         silent = None if code else (silent or time.time())
+        if local and silent and time.time() - silent > 120 and rpc_waiting():
+            # not a memory problem: the loop holds llama-server back until the PC answers, nothing is
+            # loaded on the phone. Keep the loop, it starts the model by itself once the PC is back.
+            sw_step('load', 'fail', 'воркеры ПК (rpc-server) не отвечают 2 мин — llama-server ждёт их и запустится сам')
+            return False
         why = ('llama-server падает при загрузке (×%d)' % crashes if crashes >= 2 else
                'llama-server не отвечает уже 2 мин' if silent and time.time() - silent > 120 else None)
         if why:                                    # typically out of memory: stop the loop so the phone is usable
